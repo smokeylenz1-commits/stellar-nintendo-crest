@@ -1,3 +1,8 @@
+
+resource "random_id" "snapshot_suffix" {
+  byte_length = 4
+}
+
 ################################################################################
 # RDS module – PostgreSQL 16, Multi-AZ in production
 ################################################################################
@@ -64,7 +69,7 @@ resource "aws_db_instance" "postgres" {
   deletion_protection     = var.multi_az # enabled in production
 
   skip_final_snapshot       = !var.multi_az
-  final_snapshot_identifier = var.multi_az ? "ipredict-${var.environment}-final" : null
+  final_snapshot_identifier = var.multi_az ? "ipredict-${var.environment}-final-${random_id.snapshot_suffix.hex}" : null
 
   tags = { Name = "ipredict-${var.environment}-postgres" }
 }
