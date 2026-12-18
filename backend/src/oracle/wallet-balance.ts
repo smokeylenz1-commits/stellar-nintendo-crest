@@ -98,6 +98,17 @@ export interface TreasuryReading {
 }
 
 /**
+ * Normalizes a balance returned by an RPC query. Negative or non-finite values are clamped to 0
+ * so a malformed RPC response cannot silently suppress depletion alerts.
+ */
+function normalizeBalanceXlm(value: number): number {
+  if (!Number.isFinite(value) || value < 0) {
+    return 0;
+  }
+  return value;
+}
+
+/**
  * One periodic treasury check (#227). Reports the relayer XLM reserve and bond capacity to the
  * monitoring channel and metrics endpoint, alerts when the relayer reserve drops below the
  * threshold or the escrowed bond capacity is depleted, and triggers auto-replenishment when a
@@ -105,8 +116,10 @@ export interface TreasuryReading {
  */
 export async function checkTreasury(deps: TreasuryMonitorDeps): Promise<TreasuryReading> {
   const threshold = deps.relayerThresholdXlm ?? RELAYER_ALERT_THRESHOLD_XLM;
-  const relayerBalanceXlm = await deps.relayerBalanceXlm();
-  const bondCapacity = classifyBondCapacity(await deps.bondCapacityXlm(), deps.requiredBondXlm);
+  const relayerBalanceXlm = normalizeBalanceXlm(await deps.relayerBalanceXlm());
+  const availableBondXlm = normalizeBalanceXlm(await deps.bondCapacityXlm());
+  const requiredBond = normalizeBalanceXlm(deps.requiredBondXlm());
+  const bondCapacity = classifyBondCapacity(availableBondXlm, requiredBond);
   const relayerBelowThreshold = relayerBalanceXlm < threshold;
 
   const reading: TreasuryReading = { relayerBalanceXlm, relayerBelowThreshold, bondCapacity };

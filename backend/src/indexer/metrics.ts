@@ -22,6 +22,15 @@ export interface OracleTreasurySnapshot {
   checkedAt: number;
 }
 
+interface Labels {
+  [key: string]: string;
+}
+
+interface Series {
+  labels: Labels;
+  value: number;
+}
+
 interface HistogramSeries {
   labels: Labels;
   buckets: number[];
@@ -48,8 +57,18 @@ interface HistogramDef {
 const registry = new Map<string, MetricDef>();
 const histogramRegistry = new Map<string, HistogramDef>();
 
+let latestTreasury: OracleTreasurySnapshot | null = null;
+
 export function setOracleTreasurySnapshot(snapshot: OracleTreasurySnapshot): void {
   latestTreasury = snapshot;
+}
+
+function define(name: string, help: string, type: "gauge" | "counter"): MetricDef {
+  const existing = registry.get(name);
+  if (existing) return existing;
+  const def: MetricDef = { name, help, type, series: new Map() };
+  registry.set(name, def);
+  return def;
 }
 
 function defineHistogram(name: string, help: string, buckets: number[]): HistogramDef {
@@ -80,6 +99,20 @@ export const indexerSequenceGapsTotal = define("indexer_sequence_gaps_total", "L
 export const indexerSequenceGapUnresolvedTotal = define("indexer_sequence_gap_unresolved_total", "Ledger sequence gaps that could not be resolved within the retry budget.", "counter");
 export const indexerSequenceGapRetriesTotal = define("indexer_sequence_gap_retries_total", "Retry attempts made to fetch missed ledger sequences.", "counter");
 
+/** Soroban RPC endpoint failover (#440). */
+export const indexerRpcFailoverTotal = define("indexer_rpc_failover_total", "Number of Soroban RPC endpoint failovers.", "counter");
+export const indexerRpcActiveEndpoint = define("indexer_rpc_active_endpoint", "Currently active Soroban RPC endpoint (1 for the active endpoint).", "gauge");
+
+/** Soroban RPC error counter (#441). */
+export const rpcErrorsTotal = define("rpc_errors_total", "Total Soroban RPC errors encountered by the indexer.", "counter");
+
+/** Token mint/burn velocity snapshots (#441). */
+export const tokenMintTotal = define("token_mint_total", "Cumulative tokens minted via SEP-41 mint events.", "counter");
+export const tokenBurnTotal = define("token_burn_total", "Cumulative tokens burned via SEP-41 burn events.", "counter");
+export const tokenCirculatingSupply = define("token_circulating_supply", "Current circulating token supply (minted minus burned).", "gauge");
+export const tokenMintVelocityPerMinute = define("token_mint_velocity_per_minute", "Token mint velocity over the trailing window (tokens per minute).", "gauge");
+export const tokenBurnVelocityPerMinute = define("token_burn_velocity_per_minute", "Token burn velocity over the trailing window (tokens per minute).", "gauge");
+
 export const pgPoolActiveConnections = define("pg_pool_active_connections", "Number of active connections.", "gauge");
 export const pgPoolIdleConnections = define("pg_pool_idle_connections", "Number of idle connections.", "gauge");
 export const pgPoolWaitingQueries = define("pg_pool_waiting_queries", "Number of queries waiting for a connection.", "gauge");
@@ -96,9 +129,68 @@ export const indexerEventIngestionSeconds = defineHistogram(
   [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10],
 );
 
+/** Transaction confirmation latency histogram (#441), in seconds. */
+export const txConfirmationLatencySeconds = defineHistogram(
+  "tx_confirmation_latency_seconds",
+  "Stellar transaction confirmation latency in seconds.",
+  [0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300],
+);
+
 /** Sets a gauge to `value` for the given labels. */
 export function setGauge(def: MetricDef, value: number, labels: Labels = {}): void {
   def.series.set(labelKey(labels), { labels, value });
+}
+
+/** Increments a counter by `delta` for the given labels. */
+export function incCounter(def: MetricDef, delta = 1, labels: Labels = {}): void {
+  const key = labelKey(labels);
+  const existing = def.series.get(key);
+  if (existing) {
+    existing.value += delta;
+  } else {
+    def.series.set(key, { labels, value: delta });
+  }
+}
+
+/** Records a Soroban RPC failover from one endpoint to another (#440). */
+export function recordRpcFailover(from: string, to: string): void {
+  incCounter(indexerRpcFailoverTotal, 1, { from, to });
+}
+
+/** Marks the currently active Soroban RPC endpoint (#440). */
+export function setActiveRpcEndpoint(endpoint: string): void {
+  for (const s of indexerRpcActiveEndpoint.series.values()) {
+    if (s.labels.endpoint !== endpoint) {
+      s.value = 0;
+    }
+  }
+  setGauge(indexerRpcActiveEndpoint, 1, { endpoint });
+}
+
+/** Records a Soroban RPC error (#441). */
+export function recordRpcError(endpoint?: string): void {
+  incCounter(rpcErrorsTotal, 1, endpoint ? { endpoint } : {});
+}
+
+/** Records a token mint/burn velocity snapshot (#441). */
+export function recordTokenVelocitySnapshot(snapshot: {
+  mintedTotal: number;
+  burnedTotal: number;
+  circulating: number;
+  mintVelocityPerMinute: number;
+  burnVelocityPerMinute: number;
+}): void {
+  setGauge(tokenMintTotal, snapshot.mintedTotal);
+  setGauge(tokenBurnTotal, snapshot.burnedTotal);
+  setGauge(tokenCirculatingSupply, snapshot.circulating);
+  setGauge(tokenMintVelocityPerMinute, snapshot.mintVelocityPerMinute);
+  setGauge(tokenBurnVelocityPerMinute, snapshot.burnVelocityPerMinute);
+}
+
+/** Records a transaction confirmation latency observation (#441). */
+export function observeTxConfirmationLatency(seconds: number, labels: Labels = {}): void {
+  observeHistogram(txConfirmationLatencySeconds, seconds, labels);
+  setGauge(stellarTxConfirmationSeconds, seconds, labels);
 }
 
 function renderTreasuryMetrics(): string {
@@ -110,6 +202,27 @@ function renderTreasuryMetrics(): string {
       'oracle_treasury_snapshot_available 0\n'
     );
   }
+  return (
+    '# HELP oracle_treasury_snapshot_available Whether a treasury balance snapshot has been recorded\n' +
+    '# TYPE oracle_treasury_snapshot_available gauge\n' +
+    'oracle_treasury_snapshot_available 1\n' +
+    '# HELP oracle_treasury_wallet_xlm Relayer wallet XLM balance.\n' +
+    '# TYPE oracle_treasury_wallet_xlm gauge\n' +
+    `oracle_treasury_wallet_xlm ${snapshot.walletXlm}\n` +
+    '# HELP oracle_treasury_escrowed_bond_xlm Total XLM escrowed for challenge bonds.\n' +
+    '# TYPE oracle_treasury_escrowed_bond_xlm gauge\n' +
+    `oracle_treasury_escrowed_bond_xlm ${snapshot.escrowedBondXlm}\n` +
+    '# HELP oracle_treasury_min_wallet_xlm Minimum required relayer wallet XLM.\n' +
+    '# TYPE oracle_treasury_min_wallet_xlm gauge\n' +
+    `oracle_treasury_min_wallet_xlm ${snapshot.minWalletXlm}\n` +
+    '# HELP oracle_treasury_min_bond_xlm Minimum required escrowed bond XLM.\n' +
+    '# TYPE oracle_treasury_min_bond_xlm gauge\n' +
+    `oracle_treasury_min_bond_xlm ${snapshot.minBondXlm}\n` +
+    '# HELP oracle_treasury_checked_at_ms Unix ms timestamp of the last balance check.\n' +
+    '# TYPE oracle_treasury_checked_at_ms gauge\n' +
+    `oracle_treasury_checked_at_ms ${snapshot.checkedAt}\n`
+  );
+}
 
 /** Records an observation into a histogram for the given labels. */
 export function observeHistogram(def: HistogramDef, value: number, labels: Labels = {}): void {
@@ -163,15 +276,6 @@ function formatHistogram(def: HistogramDef): string[] {
   const lines: string[] = [];
   lines.push(`# HELP ${def.name} ${def.help}`);
   lines.push(`# TYPE ${def.name} histogram`);
-  if (def.series.size === 0) {
-    for (const b of def.buckets) {
-      lines.push(`${def.name}_bucket{le="${b}"} 0`);
-    }
-    lines.push(`${def.name}_bucket{le="+Inf"} 0`);
-    lines.push(`${def.name}_sum 0`);
-    lines.push(`${def.name}_count 0`);
-    return lines;
-  }
   for (const s of def.series.values()) {
     for (let i = 0; i < s.buckets.length; i++) {
       const labels = { ...s.labels, le: String(s.buckets[i]) };
@@ -185,7 +289,7 @@ function formatHistogram(def: HistogramDef): string[] {
   return lines;
 }
 
-/** Renders every metric in the Prometheus text exposition format. */
+/** Renders all registered metrics in Prometheus exposition format. */
 export function renderMetrics(): string {
   const lines: string[] = [];
   for (const def of registry.values()) {
@@ -193,21 +297,32 @@ export function renderMetrics(): string {
     lines.push(`# TYPE ${def.name} ${def.type}`);
     if (def.series.size === 0) {
       lines.push(`${def.name} 0`);
-    }
-    for (const s of def.series.values()) {
-      lines.push(`${def.name}${formatLabels(s.labels)} ${s.value}`);
+    } else {
+      for (const s of def.series.values()) {
+        lines.push(`${def.name}${formatLabels(s.labels)} ${s.value}`);
+      }
     }
   }
   for (const def of histogramRegistry.values()) {
     lines.push(...formatHistogram(def));
   }
+  lines.push(renderTreasuryMetrics().trimEnd());
   return lines.join("\n") + "\n";
 }
 
+/** Express router exposing GET /metrics in Prometheus exposition format. */
+export function metricsRouter(): Router {
+  const router = Router();
+  router.get("/metrics", (_req: Request, res: Response) => {
+    res.setHeader("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
+    res.status(200).send(renderMetrics());
+  });
   return router;
 }
 
-export const ORACLE_TREASURY_DEFAULTS = {
-  minWalletXlm: DEFAULT_MIN_WALLET_XLM,
-  minBondXlm: DEFAULT_MIN_BOND_XLM,
-};
+/** Optional helper to record pg pool stats. */
+export function recordPgPoolStats(pool: Pool): void {
+  setGauge(pgPoolActiveConnections, pool.totalCount - pool.idleCount);
+  setGauge(pgPoolIdleConnections, pool.idleCount);
+  setGauge(pgPoolWaitingQueries, pool.waitingCount);
+}

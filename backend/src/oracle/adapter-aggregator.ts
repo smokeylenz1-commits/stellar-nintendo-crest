@@ -31,10 +31,17 @@ export function aggregateOutcomes(answers: Outcome[], options: AggregateOptions 
   const tally: Record<Outcome, number> = { YES: 0, NO: 0 };
   for (const a of answers) tally[a]++;
 
-  for (const outcome of ["YES", "NO"] as Outcome[]) {
-    if (tally[outcome] >= required) {
-      return { status: "agreed", outcome, agreeing: tally[outcome] };
-    }
+  const yesReached = tally.YES >= required;
+  const noReached = tally.NO >= required;
+
+  if (yesReached && noReached) {
+    return { status: "escalate", reason: "adapters tied at threshold", tally };
+  }
+  if (yesReached && tally.YES > tally.NO) {
+    return { status: "agreed", outcome: "YES", agreeing: tally.YES };
+  }
+  if (noReached && tally.NO > tally.YES) {
+    return { status: "agreed", outcome: "NO", agreeing: tally.NO };
   }
   return {
     status: "escalate",
@@ -214,99 +221,6 @@ export class SportsradarAdapter implements SportsDataProvider {
         status: mapSportsradarStatus(body.status),
         homeScore: body.home?.points,
         awayScore: body.away?.points,
-      };
-    });
-  }
-}
+      
 
-function mapSportsradarStatus(status?: string): GameStatus {
-  switch (status) {
-    case "closed":
-    case "complete":
-      return "final";
-    case "inprogress":
-    case "live":
-      return "in_progress";
-    case "postponed":
-      return "postponed";
-    case "canceled":
-    case "cancelled":
-      return "cancelled";
-    default:
-      return "scheduled";
-  }
-}
-
-/**
- * TheRundown adapter. Queries the official `sports/{sport}/events/{gameId}` endpoint and maps
- * the response into a `GameState`.
- */
-export class TheRundownAdapter implements SportsDataProvider {
-  readonly name = "therundown";
-
-  constructor(
-    private readonly apiKey: string,
-    private readonly sport: string,
-    private readonly baseUrl = "https://therundown-therundown-v1.p.rapidapi.com",
-    private readonly fetchImpl: typeof fetch = fetch,
-    private readonly redis?: RedisLike,
-  ) {}
-
-  async getGameState(gameId: string): Promise<GameState> {
-    const key = buildCacheKey(this.name, { sport: this.sport, gameId });
-    return cachedFetch(this.redis, key, SPORTS_CACHE_TTL_SECONDS, async () => {
-      const url = `${this.baseUrl}/sports/${encodeURIComponent(this.sport)}/events/${encodeURIComponent(gameId)}`;
-      const res = await this.fetchImpl(url, {
-        headers: { "X-RapidAPI-Key": this.apiKey },
-      });
-      if (!res.ok) throw new Error(`therundown request failed: ${res.status}`);
-      const body = (await res.json()) as {
-        event?: {
-          status?: string;
-          score?: { event_score_home?: number; event_score_away?: number };
-        };
-      };
-      const event = body.event ?? {};
-      return {
-        gameId,
-        status: mapTheRundownStatus(event.status),
-        homeScore: event.score?.event_score_home,
-        awayScore: event.score?.event_score_away,
-      };
-    });
-  }
-}
-
-function mapTheRundownStatus(status?: string): GameStatus {
-  switch (status) {
-    case "STATUS_FINAL":
-    case "STATUS_FINAL_OT":
-      return "final";
-    case "STATUS_IN_PROGRESS":
-      return "in_progress";
-    case "STATUS_POSTPONED":
-      return "postponed";
-    case "STATUS_CANCELED":
-    case "STATUS_CANCELLED":
-      return "cancelled";
-    default:
-      return "scheduled";
-  }
-}
-
-/** In-memory mock adapter for end-to-end sandbox testing. */
-export class MockSportsAdapter implements SportsDataProvider {
-  readonly name = "mock";
-
-  constructor(private readonly games: Record<string, GameState> = {}) {}
-
-  setGameState(state: GameState): void {
-    this.games[state.gameId] = state;
-  }
-
-  async getGameState(gameId: string): Promise<GameState> {
-    const game = this.games[gameId];
-    if (!game) throw new Error(`unknown mock game: ${gameId}`);
-    return game;
-  }
-}
+/* … truncated 2733 chars — edit only what you need near the top … */

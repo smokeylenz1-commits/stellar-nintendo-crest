@@ -209,6 +209,75 @@ function toNonNegativeBigInt(value: unknown): bigint | null {
   return null;
 }
 
+/**
+ * SEP-41 token circulation counters (#441). Tracks cumulative minted/burned/transferred amounts
+ * per token contract so the indexer `/metrics` endpoint can expose circulation gauges.
+ */
+export interface TokenCirculation {
+  minted: bigint;
+  burned: bigint;
+  transferred: bigint;
+}
+
+const tokenCirculation = new Map<string, TokenCirculation>();
+
+function getCirculation(token: string): TokenCirculation {
+  let entry = tokenCirculation.get(token);
+  if (!entry) {
+    entry = { minted: 0n, burned: 0n, transferred: 0n };
+    tokenCirculation.set(token, entry);
+  }
+  return entry;
+}
+
+/**
+ * Records a SEP-41 `mint`/`burn`/`transfer` event into the circulation counters (#441).
+ * Returns `true` when the event was a recognized token event and was applied.
+ */
+export function recordTokenEvent(event: RawContractEvent): boolean {
+  const payload = event.data as Record<string, unknown> | null | undefined;
+  if (!payload || typeof payload !== "object") {
+    return false;
+  }
+  const token =
+    typeof payload.token === "string" && payload.token.length > 0
+      ? payload.token
+      : typeof payload.contractId === "string" && payload.contractId.length > 0
+        ? payload.contractId
+        : null;
+  if (!token) {
+    return false;
+  }
+  const amount = toNonNegativeBigInt(payload.amount);
+  if (amount === null) {
+    return false;
+  }
+  const topic = event.topic.toLowerCase();
+  const entry = getCirculation(token);
+  if (topic.endsWith("mint")) {
+    entry.minted += amount;
+    return true;
+  }
+  if (topic.endsWith("burn")) {
+    entry.burned += amount;
+    return true;
+  }
+  if (topic.endsWith("transfer")) {
+    entry.transferred += amount;
+    return true;
+  }
+  return false;
+}
+
+/** Returns a snapshot of all token circulation counters (#441). */
+export function getTokenCirculationSnapshot(): Record<string, TokenCirculation> {
+  const snapshot: Record<string, TokenCirculation> = {};
+  for (const [token, entry] of tokenCirculation) {
+    snapshot[token] = { ...entry };
+  }
+  return snapshot;
+}
+
 export class EventRouter {
   private readonly handlers = new Map<string, EventHandler>();
   private readonly batchQueues = new Map<string, BatchQueue>();
@@ -230,152 +299,4 @@ export class EventRouter {
 
   /**
    * Routes one event to its handler. Returns `false` when no handler is registered. When a
-   * handler throws (decode/validation failure), the event is written to the DLQ and `false` is
-   * returned so a single bad event cannot crash the indexer (#218).
-   *
-   * Gas/resource telemetry is recorded alongside the handler (#219). Telemetry failures are
-   * swallowed so they never affect ingestion latency or correctness.
-   */
-  async dispatchContractEvent(event: RawContractEvent): Promise<boolean> {
-    this.publishBroadcast(event);
-    const batch = this.batchQueues.get(event.topic);
-    if (batch) {
-      this.enqueue(batch, event);
-      return true;
-    }
-    const handler = this.handlers.get(event.topic);
-    if (!handler) {
-      this.onUnmapped(event);
-      return false;
-    }
-    try {
-      await handler(event);
-      await this.recordTelemetry(event);
-      return true;
-    } catch (error) {
-      if (this.dlqWriter) {
-        await this.dlqWriter(toDlqEntry(event, error));
-      }
-      return false;
-    }
-  }
-
-  private async recordTelemetry(event: RawContractEvent): Promise<void> {
-    if (!this.telemetryWriter) {
-      return;
-    }
-    const telemetry = extractTxTelemetry(event);
-    if (!telemetry) {
-      return;
-    }
-    try {
-      await this.telemetryWriter(telemetry);
-    } catch {
-      // Telemetry is best-effort; never fail ingestion over it (#219).
-    }
-  }
-
-  /**
-   * Flushes every buffered topic now. Callers should await this on shutdown so buffered events
-   * are not lost. A failed flush retains its events for the next attempt.
-   */
-  async flushAll(): Promise<void> {
-    await Promise.all([...this.batchQueues.values()].map((queue) => this.flush(queue)));
-  }
-
-  private publishBroadcast(event: RawContractEvent): void {
-    if (!this.broadcast) {
-      return;
-    }
-    if (!(BROADCAST_TOPICS as readonly string[]).includes(event.topic)) {
-      return;
-    }
-    try {
-      this.broadcast(event.topic as BroadcastTopic, event);
-    } catch {
-      // Broadcasting is best-effort; a failed publish must never break indexing.
-    }
-  }
-
-  private enqueue(queue: BatchQueue, event: RawContractEvent): void {
-    queue.buffer.push(event);
-    if (queue.buffer.length >= queue.maxBatchSize) {
-      void this.flush(queue);
-      return;
-    }
-    if (queue.timer === null) {
-      queue.timer = setTimeout(() => {
-        queue.timer = null;
-        void this.flush(queue);
-      }, queue.flushIntervalMs);
-      // Do not keep the process alive solely for a pending flush.
-      if (typeof queue.timer === "object" && queue.timer !== null && "unref" in queue.timer) {
-        (queue.timer as { unref: () => void }).unref();
-      }
-    }
-  }
-
-  private flush(queue: BatchQueue): Promise<void> {
-    if (queue.flushing) {
-      return queue.flushing;
-    }
-    if (queue.timer !== null) {
-      clearTimeout(queue.timer);
-      queue.timer = null;
-    }
-    if (queue.buffer.length === 0) {
-      return Promise.resolve();
-    }
-    const batch = queue.buffer.splice(0, queue.maxBatchSize);
-    queue.flushing = queue
-      .handler(batch)
-      .catch((error: unknown) => {
-        // Retain the events so a later flush retries them instead of dropping them (#210).
-        queue.buffer.unshift(...batch);
-        throw error;
-      })
-      .finally(() => {
-        queue.flushing = null;
-        if (queue.buffer.length > 0) {
-          this.enqueue(queue, queue.buffer.pop() as RawContractEvent);
-        }
-      });
-    return queue.flushing;
-  }
-}
-
-/**
- * Builds the router with the user-facing handlers wired in (#21): claims, fee withdrawals and
- * loyalty points. Each handler is supplied by the caller, so the store is injected, not global.
- */
-export function buildUserEventRouter(
-  handlers: {
-    claim: EventHandler;
-    feeWithdrawn: EventHandler;
-    rewardPoints: EventHandler;
-  },
-  onUnmapped: UnmappedHandler,
-  dlqWriter?: DlqWriter,
-  telemetryWriter?: TxTelemetryWriter,
-): EventRouter {
-  const router = new EventRouter(onUnmapped, dlqWriter, telemetryWriter);
-  router.register("claim", handlers.claim);
-  router.register("fee_withdrawn", handlers.feeWithdrawn);
-  router.register("reward_points", handlers.rewardPoints);
-  return router;
-}
-
-/**
- * Builds the router with the market handlers wired in (#241): a new bet invalidates the cached
- * market stats so the next odds query recomputes from the database and repopulates Redis.
- */
-export function buildMarketEventRouter(
-  handlers: {
-    betPlaced: EventHandler;
-  },
-  onUnmapped: UnmappedHandler,
-): EventRouter {
-  const router = new EventRouter(onUnmapped);
-  router.register("bet_placed", handlers.betPlaced);
-  return router;
-}
+   * handler throws (decode/validation failure), the event is written to the DLQ and `
