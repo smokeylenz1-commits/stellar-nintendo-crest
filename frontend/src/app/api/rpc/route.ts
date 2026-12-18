@@ -188,6 +188,15 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
   }
 
+  if (Array.isArray(payload)) {
+    return NextResponse.json({ error: "Batch requests are not supported" }, { status: 400 });
+  }
+
+  const contentLength = req.headers.get("content-length");
+  if (contentLength && parseInt(contentLength, 10) > 64 * 1024) {
+    return NextResponse.json({ error: "Payload too large" }, { status: 413 });
+  }
+
   const method = typeof payload?.method === "string" ? payload.method : "";
   if (!method || !isAllowedMethod(method)) {
     return NextResponse.json(
