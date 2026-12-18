@@ -13,6 +13,20 @@ export interface FreshnessConfig {
   opsWebhookUrl?: string;
 }
 
+
+/** Category-specific freshness thresholds (ms). */
+export const CATEGORY_FRESHNESS_MS: Record<string, number> = {
+  crypto: 60_000,
+  sports: 6 * 60 * 60 * 1000,
+  politics: 12 * 60 * 60 * 1000,
+  science: 3 * 60 * 60 * 1000,
+  weather: 60 * 60 * 1000,
+};
+
+export function freshnessMsForCategory(category: string): number {
+  return CATEGORY_FRESHNESS_MS[category] ?? DEFAULT_FRESHNESS_CONFIG.maxAgeMs;
+}
+
 export interface ProposedOutcome {
   marketId: string;
   proposedOutcome: string;
