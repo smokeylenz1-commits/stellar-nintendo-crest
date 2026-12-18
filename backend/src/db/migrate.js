@@ -10,7 +10,7 @@ function listMigrationFiles() {
   }
   return fs
     .readdirSync(MIGRATIONS_DIR)
-    .filter((file) => file.endsWith('.sql'))
+    .filter((file) => file.endsWith('.sql') && !file.endsWith('.down.sql'))
     .sort((a, b) => a.localeCompare(b));
 }
 
