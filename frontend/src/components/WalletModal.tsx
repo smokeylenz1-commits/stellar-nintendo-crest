@@ -7,6 +7,7 @@ interface WalletModalProps {
   address?: string;
   onConnect?: () => void;
   onDisconnect?: () => void;
+  networkWarning?: string;
 }
 
 const WalletModal: React.FC<WalletModalProps> = ({
@@ -16,6 +17,7 @@ const WalletModal: React.FC<WalletModalProps> = ({
   address,
   onConnect,
   onDisconnect,
+  networkWarning,
 }) => {
   const modalRef = useRef<HTMLDivElement>(null);
   const previouslyFocused = useRef<HTMLElement | null>(null);
@@ -113,6 +115,11 @@ const WalletModal: React.FC<WalletModalProps> = ({
         </div>
 
         <div className="wallet-modal-body">
+          {networkWarning && (
+            <p className="wallet-modal-warning" role="alert">
+              {networkWarning}
+            </p>
+          )}
           {address ? (
             <>
               <p className="wallet-modal-label">Connected address</p>

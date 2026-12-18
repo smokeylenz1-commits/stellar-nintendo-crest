@@ -95,16 +95,11 @@ export const ADMIN_PUBLIC_KEY =
   process.env.NEXT_PUBLIC_ADMIN_PUBLIC_KEY || "";
 
 // ── Fee Sponsorship ───────────────────────────────────────────────────────────
-// SECURITY WARNING: NEXT_PUBLIC_ vars are embedded in the JS bundle.
-// On MAINNET: leave NEXT_PUBLIC_SPONSOR_SECRET_KEY blank.
-//   → Users pay their own small gas fee (~0.01–0.05 XLM).
-//   → Your sponsor account cannot be drained.
-// On TESTNET only: you may set it for gasless UX testing.
-//
-// For mainnet gasless UX: implement a /api/sponsor server-side route instead.
-
-export const SPONSOR_SECRET_KEY =
-  process.env.NEXT_PUBLIC_SPONSOR_SECRET_KEY || "";
+// SECURITY: Fee sponsorship is handled server-side by `/api/sponsor`
+// (see src/app/api/sponsor/route.ts), which reads the server-only
+// `SPONSOR_SECRET_KEY` env var. No sponsor secret is ever exposed to the
+// client bundle. Users pay their own small gas fee (~0.01–0.05 XLM) unless
+// the server route sponsors an allowlisted contract invocation.
 
 // ── Fee Model (basis points) ──────────────────────────────────────────────────
 // 2% total: 1.5% platform (accumulated fees) + 0.5% referrer

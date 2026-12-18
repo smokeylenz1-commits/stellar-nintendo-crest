@@ -1,175 +1,135 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
-export interface MarketBet {
+export interface Bet {
   id: string;
   marketId: string;
-  outcome: string;
+  outcome: 'yes' | 'no';
   amount: number;
-  bettor?: string;
   timestamp: number;
 }
 
-export interface MarketPool {
-  outcome: string;
-  balance: number;
-}
-
-export interface MarketOdds {
-  outcome: string;
-  odds: number;
-}
-
-export type OddsDirection = 'up' | 'down' | 'flat';
-
 export interface MarketLiveState {
-  bets: MarketBet[];
-  pools: MarketPool[];
-  odds: MarketOdds[];
-  oddsDirections: Record<string, OddsDirection>;
+  bets: Bet[];
+  pools: { yes: number; no: number };
+  odds: { yes: number; no: number };
   connected: boolean;
-  error: string | null;
-}
-
-interface UseMarketLiveUpdatesResult extends MarketLiveState {
-  reconnect: () => void;
 }
 
 const INITIAL_STATE: MarketLiveState = {
   bets: [],
-  pools: [],
-  odds: [],
-  oddsDirections: {},
+  pools: { yes: 0, no: 0 },
+  odds: { yes: 0.5, no: 0.5 },
   connected: false,
-  error: null,
 };
 
-const MAX_BETS = 100;
-const BASE_RECONNECT_DELAY = 1000;
-const MAX_RECONNECT_DELAY = 30000;
+const MAX_BETS = 50;
+const BASE_RECONNECT_DELAY_MS = 1000;
+const MAX_RECONNECT_DELAY_MS = 30000;
 
-function resolveStreamUrl(marketId: string): string {
-  const base =
-    typeof process !== 'undefined' && process.env && process.env.NEXT_PUBLIC_API_URL
-      ? process.env.NEXT_PUBLIC_API_URL
-      : '';
-  return `${base}/api/markets/${encodeURIComponent(marketId)}/live`;
+interface LiveUpdatePayload {
+  bets?: Bet[];
+  pools?: { yes: number; no: number };
+  odds?: { yes: number; no: number };
 }
 
-function computeDirections(
-  previous: MarketOdds[],
-  next: MarketOdds[],
-): Record<string, OddsDirection> {
-  const prevMap = new Map(previous.map((o) => [o.outcome, o.odds]));
-  const directions: Record<string, OddsDirection> = {};
-  for (const item of next) {
-    const before = prevMap.get(item.outcome);
-    if (before === undefined || before === item.odds) {
-      directions[item.outcome] = 'flat';
-    } else {
-      directions[item.outcome] = item.odds > before ? 'up' : 'down';
-    }
+function dedupeBets(incoming: Bet[], existing: Bet[]): Bet[] {
+  const seen = new Set<string>();
+  const result: Bet[] = [];
+  for (const bet of [...incoming, ...existing]) {
+    if (seen.has(bet.id)) continue;
+    seen.add(bet.id);
+    result.push(bet);
   }
-  return directions;
+  return result.slice(0, MAX_BETS);
 }
 
-/**
- * Subscribes to live market updates over Server-Sent Events.
- *
- * Streams incoming bets, pool balance shifts, and odds changes directly into
- * React state so odds update instantly when bets land on-chain, replacing the
- * 5s polling delay of `useVisiblePoll`. Reconnects automatically with
- * exponential backoff if the connection drops.
- */
-export function useMarketLiveUpdates(marketId: string): UseMarketLiveUpdatesResult {
+export function useMarketLiveUpdates(marketId: string | undefined) {
   const [state, setState] = useState<MarketLiveState>(INITIAL_STATE);
-  const sourceRef = useRef<EventSource | null>(null);
-  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const attemptRef = useRef(0);
-  const closedRef = useRef(false);
-
-  const clearReconnectTimer = useCallback(() => {
-    if (reconnectTimerRef.current !== null) {
-      clearTimeout(reconnectTimerRef.current);
-      reconnectTimerRef.current = null;
-    }
-  }, []);
-
-  const connect = useCallback(() => {
-    if (!marketId || typeof EventSource === 'undefined') {
-      return;
-    }
-
-    clearReconnectTimer();
-    sourceRef.current?.close();
-
-    const source = new EventSource(resolveStreamUrl(marketId));
-    sourceRef.current = source;
-
-    source.onopen = () => {
-      attemptRef.current = 0;
-      setState((prev) => ({ ...prev, connected: true, error: null }));
-    };
-
-    source.onmessage = (event: MessageEvent<string>) => {
-      try {
-        const payload = JSON.parse(event.data) as Partial<MarketLiveState> & {
-          type?: string;
-        };
-        setState((prev) => {
-          const nextOdds = payload.odds ?? prev.odds;
-          return {
-            ...prev,
-            bets: payload.bets
-              ? [...payload.bets, ...prev.bets].slice(0, MAX_BETS)
-              : prev.bets,
-            pools: payload.pools ?? prev.pools,
-            odds: nextOdds,
-            oddsDirections: computeDirections(prev.odds, nextOdds),
-          };
-        });
-      } catch {
-        setState((prev) => ({ ...prev, error: 'Malformed live update payload' }));
-      }
-    };
-
-    source.onerror = () => {
-      source.close();
-      sourceRef.current = null;
-      setState((prev) => ({ ...prev, connected: false }));
-
-      if (closedRef.current) {
-        return;
-      }
-
-      const delay = Math.min(
-        BASE_RECONNECT_DELAY * 2 ** attemptRef.current,
-        MAX_RECONNECT_DELAY,
-      );
-      attemptRef.current += 1;
-      reconnectTimerRef.current = setTimeout(connect, delay);
-    };
-  }, [marketId, clearReconnectTimer]);
 
   useEffect(() => {
-    closedRef.current = false;
-    attemptRef.current = 0;
+    if (!marketId) return;
+
     setState(INITIAL_STATE);
+    attemptRef.current = 0;
+
+    let source: EventSource | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let disposed = false;
+
+    const clearReconnectTimer = () => {
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+    };
+
+    const connect = () => {
+      if (disposed || document.hidden) return;
+
+      source = new EventSource(`/api/markets/${marketId}/live`);
+
+      source.onopen = () => {
+        attemptRef.current = 0;
+        setState((prev) => ({ ...prev, connected: true }));
+      };
+
+      source.onmessage = (event) => {
+        let payload: LiveUpdatePayload;
+        try {
+          payload = JSON.parse(event.data);
+        } catch {
+          return;
+        }
+
+        setState((prev) => ({
+          ...prev,
+          bets: payload.bets ? dedupeBets(payload.bets, prev.bets) : prev.bets,
+          pools: payload.pools ?? prev.pools,
+          odds: payload.odds ?? prev.odds,
+        }));
+      };
+
+      source.onerror = () => {
+        source?.close();
+        source = null;
+        setState((prev) => ({ ...prev, connected: false }));
+
+        if (disposed || document.hidden) return;
+
+        const delay = Math.min(
+          BASE_RECONNECT_DELAY_MS * 2 ** attemptRef.current,
+          MAX_RECONNECT_DELAY_MS,
+        );
+        attemptRef.current += 1;
+        clearReconnectTimer();
+        reconnectTimer = setTimeout(connect, delay);
+      };
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        clearReconnectTimer();
+        source?.close();
+        source = null;
+        setState((prev) => ({ ...prev, connected: false }));
+      } else if (!source && !disposed) {
+        attemptRef.current = 0;
+        connect();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
     connect();
 
     return () => {
-      closedRef.current = true;
+      disposed = true;
       clearReconnectTimer();
-      sourceRef.current?.close();
-      sourceRef.current = null;
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      source?.close();
+      source = null;
     };
-  }, [connect, clearReconnectTimer]);
+  }, [marketId]);
 
-  const reconnect = useCallback(() => {
-    attemptRef.current = 0;
-    connect();
-  }, [connect]);
-
-  return { ...state, reconnect };
+  return state;
 }
-
-export default useMarketLiveUpdates;

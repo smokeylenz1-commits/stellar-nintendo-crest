@@ -4,136 +4,131 @@ import {
   FreighterModule,
   xBullModule,
   AlbedoModule,
-  FREIGHTER_ID,
-  XBULL_ID,
-  ALBEDO_ID,
-} from "@creit.tech/stellar-wallets-kit";
-import { NETWORK } from "@/config/network";
-import { AppErrorType } from "@/types";
-import type { WalletType } from "./types";
+  LobstrModule,
+  WalletConnectModule,
+} from '@creit.tech/stellar-wallets-kit';
+import { NETWORK } from '../config/network';
+import { AppErrorType } from '../types/errors';
 
-// ── Wallet ID mapping ─────────────────────────────────────────────────────────
+export class WalletError extends Error {
+  type: AppErrorType;
+  details?: string;
 
-const WALLET_ID_MAP: Record<WalletType, string> = {
-  freighter: FREIGHTER_ID,
-  xbull: XBULL_ID,
-  albedo: ALBEDO_ID,
+  constructor(type: AppErrorType, message: string, details?: string) {
+    super(message);
+    this.name = 'WalletError';
+    this.type = type;
+    this.details = details;
+    Object.setPrototypeOf(this, WalletError.prototype);
+  }
+}
+
+export const WALLET_ID_MAP: Record<string, string> = {
+  freighter: 'freighter',
+  xbull: 'xbull',
+  albedo: 'albedo',
+  lobstr: 'lobstr',
+  walletconnect: 'walletconnect',
 };
 
-// ── Singleton instance ────────────────────────────────────────────────────────
+const kit = new StellarWalletsKit({
+  network: NETWORK.name === 'mainnet' ? WalletNetwork.PUBLIC : WalletNetwork.TESTNET,
+  selectedWalletId: WALLET_ID_MAP.freighter,
+  modules: [
+    new FreighterModule(),
+    new xBullModule(),
+    new AlbedoModule(),
+    new LobstrModule(),
+    new WalletConnectModule({
+      projectId: import.meta.env.VITE_WALLETCONNECT_PROJECT_ID ?? '',
+      name: 'Stellar Market',
+      description: 'Stellar prediction market',
+      url: window.location.origin,
+      icons: [],
+    }),
+  ],
+});
 
-let _kit: StellarWalletsKit | null = null;
+const EXPECTED_PASSPHRASE =
+  NETWORK.name === 'mainnet'
+    ? 'Public Global Stellar Network ; September 2015'
+    : 'Test SDF Network ; September 2015';
 
-/**
- * Get or create the StellarWalletsKit singleton.
- * Lazy-initialized on first call with Freighter, xBull, and Albedo modules.
- */
-export function getWalletKit(): StellarWalletsKit {
-  if (!_kit) {
-    const networkPassphrase =
-      NETWORK.passphrase === "Test SDF Network ; September 2015"
-        ? WalletNetwork.TESTNET
-        : WalletNetwork.PUBLIC;
-
-    _kit = new StellarWalletsKit({
-      network: networkPassphrase,
-      selectedWalletId: FREIGHTER_ID,
-      modules: [
-        new FreighterModule(),
-        new xBullModule(),
-        new AlbedoModule(),
-      ],
-    });
+function assertNetworkMatch(walletPassphrase?: string): void {
+  if (!walletPassphrase) return;
+  if (walletPassphrase !== EXPECTED_PASSPHRASE) {
+    throw new WalletError(
+      AppErrorType.WALLET,
+      `Wallet network mismatch: please switch your wallet to ${NETWORK.name} to continue.`,
+      `Expected passphrase "${EXPECTED_PASSPHRASE}" but wallet reported "${walletPassphrase}".`,
+    );
   }
-  return _kit;
 }
 
-/**
- * Select a wallet type in the kit.
- */
-export function selectWallet(type: WalletType): void {
-  const kit = getWalletKit();
-  const walletId = WALLET_ID_MAP[type];
-  kit.setWallet(walletId);
-}
+export async function connectKit(walletId: string): Promise<string> {
+  const mappedId = WALLET_ID_MAP[walletId];
+  if (!mappedId) {
+    throw new WalletError(AppErrorType.WALLET, `Unsupported wallet: ${walletId}`);
+  }
 
-/**
- * Connect to the selected wallet and return the public key.
- */
-export async function connectKit(): Promise<{ publicKey: string }> {
   try {
-    const kit = getWalletKit();
+    kit.setWallet(mappedId);
     const { address } = await kit.getAddress();
-    return { publicKey: address };
+    if (!address) {
+      throw new WalletError(AppErrorType.WALLET, 'Wallet did not return an address.');
+    }
+    return address;
   } catch (err) {
-    const message =
-      err instanceof Error ? err.message : "Failed to connect wallet";
-
-    // Detect extension not installed
-    if (
-      message.toLowerCase().includes("not installed") ||
-      message.toLowerCase().includes("not available") ||
-      message.toLowerCase().includes("no provider")
-    ) {
-      throw {
-        type: AppErrorType.WALLET,
-        message: "Wallet extension not installed",
-        details: message,
-      };
+    if (err instanceof WalletError) throw err;
+    const message = err instanceof Error ? err.message : String(err);
+    if (/not installed|not available|no module/i.test(message)) {
+      throw new WalletError(
+        AppErrorType.WALLET,
+        `Wallet "${walletId}" is not installed. Please install the extension and try again.`,
+        message,
+      );
     }
-
-    // Detect user rejection
-    if (
-      message.toLowerCase().includes("rejected") ||
-      message.toLowerCase().includes("denied") ||
-      message.toLowerCase().includes("cancelled")
-    ) {
-      throw {
-        type: AppErrorType.WALLET,
-        message: "Connection request rejected by user",
-        details: message,
-      };
+    if (/reject|denied|cancel/i.test(message)) {
+      throw new WalletError(
+        AppErrorType.WALLET,
+        'Connection request was rejected by the user.',
+        message,
+      );
     }
-
-    throw {
-      type: AppErrorType.WALLET,
-      message: "Failed to connect wallet",
-      details: message,
-    };
+    throw new WalletError(AppErrorType.WALLET, 'Failed to connect wallet.', message);
   }
 }
 
-/**
- * Sign a transaction XDR string with the currently selected wallet.
- * Returns the signed XDR string.
- */
-export async function signWithKit(xdr: string): Promise<string> {
+export async function signWithKit(xdr: string, address: string): Promise<string> {
   try {
-    const kit = getWalletKit();
     const { signedTxXdr } = await kit.signTransaction(xdr, {
-      networkPassphrase: NETWORK.passphrase,
+      address,
+      networkPassphrase: EXPECTED_PASSPHRASE,
     });
+    if (!signedTxXdr) {
+      throw new WalletError(AppErrorType.WALLET, 'Wallet did not return a signed transaction.');
+    }
     return signedTxXdr;
   } catch (err) {
-    const message =
-      err instanceof Error ? err.message : "Failed to sign transaction";
-
-    if (
-      message.toLowerCase().includes("rejected") ||
-      message.toLowerCase().includes("denied") ||
-      message.toLowerCase().includes("cancelled")
-    ) {
-      throw {
-        type: AppErrorType.WALLET,
-        message: "Transaction signing rejected by user",
-        details: message,
-      };
+    if (err instanceof WalletError) throw err;
+    const message = err instanceof Error ? err.message : String(err);
+    if (/passphrase|network/i.test(message)) {
+      assertNetworkMatch(message);
+      throw new WalletError(
+        AppErrorType.WALLET,
+        `Wallet network mismatch: please switch your wallet to ${NETWORK.name} to continue.`,
+        message,
+      );
     }
-
-    throw {
-      type: AppErrorType.WALLET,
-      message: "Failed to sign transaction",
-      details: message,
-    };
+    if (/reject|denied|cancel/i.test(message)) {
+      throw new WalletError(
+        AppErrorType.WALLET,
+        'Transaction signature was rejected by the user.',
+        message,
+      );
+    }
+    throw new WalletError(AppErrorType.WALLET, 'Failed to sign transaction.', message);
   }
 }
+
+export { kit };
