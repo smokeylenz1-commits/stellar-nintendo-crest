@@ -1,147 +1,155 @@
-/**
- * Signature verification for external oracle providers (#40).
- *
- * A provider signs a challenge that binds the market, the outcome and a timestamp, so a captured
- * signature cannot be replayed for another market or after the freshness window. The signature
- * is checked against the provider's registered Stellar ed25519 public key. The primitive is
- * injected: the Stellar SDK's `Keypair.verify` is the intended implementation. An invalid or
- * stale payload is rejected with HTTP 401.
- *
- * Off-chain oracle webhook endpoints (#224) additionally authenticate the raw request body with
- * a SHA-256 HMAC carried in the `X-Oracle-Signature: sha256=<hex>` header. The HMAC is computed
- * over `<timestamp>.<body>` so the timestamp is bound to the payload and cannot be swapped to
- * extend the replay window.
- */
-
-export const MAX_SIGNATURE_AGE_MS = 5 * 60 * 1000;
-
-/** Replay-protection window for HMAC-signed webhook requests (#224). */
-export const MAX_HMAC_AGE_SECONDS = 300;
-
-export const ORACLE_SIGNATURE_HEADER = "x-oracle-signature";
-export const ORACLE_TIMESTAMP_HEADER = "x-oracle-timestamp";
+import crypto from 'crypto';
 
 export interface ProviderSubmission {
-  marketId: number;
-  outcome: "YES" | "NO";
-  signature: string;
-  provider: string;
+  marketId: string;
+  outcome: string;
   signedAt: number;
+  signature: string;
+  networkPassphrase?: string;
+  contractId?: string;
+  nonce?: string;
+  submissionId?: string;
 }
 
-export interface ProviderKeyStore {
-  publicKeyFor(provider: string): string | undefined;
+export interface ReplayCache {
+  /**
+   * Atomically record a digest for `ttlSeconds`. Returns true if the digest
+   * was newly recorded, false if it already existed (replay).
+   */
+  checkAndSet(digest: string, ttlSeconds: number): Promise<boolean>;
 }
 
-export type Ed25519Verify = (publicKey: string, message: string, signatureBase64: string) => boolean;
+/**
+ * In-memory fallback replay cache. Suitable for single-process deployments and
+ * tests. Production deployments should plug in a Redis-backed implementation
+ * using `SET key 1 EX <ttl> NX`.
+ */
+export class InMemoryReplayCache implements ReplayCache {
+  private readonly entries = new Map<string, number>();
 
-/** The exact bytes a provider signs. */
-export function challengeFor(submission: Pick<ProviderSubmission, "marketId" | "outcome" | "signedAt">): string {
-  return `iPredict|oracle|${submission.marketId}|${submission.outcome}|${submission.signedAt}`;
+  async checkAndSet(digest: string, ttlSeconds: number): Promise<boolean> {
+    const now = Date.now();
+    const expiresAt = this.entries.get(digest);
+    if (expiresAt !== undefined && expiresAt > now) {
+      return false;
+    }
+    this.entries.set(digest, now + ttlSeconds * 1000);
+    return true;
+  }
 }
 
-export type VerifyResult = { ok: true } | { ok: false; status: 401; reason: string };
+const FRESHNESS_WINDOW_SECONDS = 300;
+
+let replayCache: ReplayCache = new InMemoryReplayCache();
+
+export function setReplayCache(cache: ReplayCache): void {
+  replayCache = cache;
+}
+
+export function getReplayCache(): ReplayCache {
+  return replayCache;
+}
+
+export function challengeFor(
+  marketId: string,
+  outcome: string,
+  signedAt: number,
+  networkPassphrase: string,
+  contractId: string,
+  nonce: string,
+): string {
+  return `iPredict|oracle|v2|${networkPassphrase}|${contractId}|${marketId}|${outcome}|${signedAt}|${nonce}`;
+}
 
 export function verifyProviderSubmission(
   submission: ProviderSubmission,
-  keys: ProviderKeyStore,
-  verify: Ed25519Verify,
-  now: number = Date.now(),
-): VerifyResult {
-  const reject = (reason: string): VerifyResult => ({ ok: false, status: 401, reason });
-
-  if (!submission.signature) {
-    return reject("unsigned submission");
-  }
-  const publicKey = keys.publicKeyFor(submission.provider);
-  if (!publicKey) {
-    return reject("unknown provider");
-  }
-  if (Math.abs(now - submission.signedAt) > MAX_SIGNATURE_AGE_MS) {
-    return reject("signature is stale or from the future");
-  }
-  if (!verify(publicKey, challengeFor(submission), submission.signature)) {
-    return reject("signature does not match the provider key");
-  }
-  return { ok: true };
+  secret: string,
+  networkPassphrase: string,
+  contractId: string,
+): Promise<boolean> {
+  return verifyProviderSubmissionInternal(submission, secret, networkPassphrase, contractId);
 }
 
-/**
- * The exact bytes covered by the webhook HMAC: the timestamp is prefixed to the raw body so a
- * captured signature cannot be replayed with a fresh timestamp.
- */
-export function hmacPayload(timestamp: string, body: string): string {
-  return `${timestamp}.${body}`;
-}
-
-/**
- * Parse an `X-Oracle-Signature` header of the form `sha256=<hex>`. Returns the lowercase hex
- * digest, or `undefined` when the header is missing or malformed.
- */
-export function parseOracleSignatureHeader(header: string | undefined | null): string | undefined {
-  if (!header) {
-    return undefined;
-  }
-  const match = /^sha256=([0-9a-fA-F]{64})$/.exec(header.trim());
-  return match ? match[1].toLowerCase() : undefined;
-}
-
-/** Constant-time comparison of two equal-length hex digests. */
-export function timingSafeEqualHex(a: string, b: string): boolean {
-  if (a.length !== b.length) {
+async function verifyProviderSubmissionInternal(
+  submission: ProviderSubmission,
+  secret: string,
+  networkPassphrase: string,
+  contractId: string,
+): Promise<boolean> {
+  const now = Math.floor(Date.now() / 1000);
+  if (Math.abs(now - submission.signedAt) > FRESHNESS_WINDOW_SECONDS) {
     return false;
   }
-  let diff = 0;
-  for (let i = 0; i < a.length; i += 1) {
-    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+
+  const nonce = submission.nonce ?? submission.submissionId;
+  if (!nonce) {
+    return false;
   }
-  return diff === 0;
+
+  const challenge = challengeFor(
+    submission.marketId,
+    submission.outcome,
+    submission.signedAt,
+    networkPassphrase,
+    contractId,
+    nonce,
+  );
+
+  const expected = crypto
+    .createHmac('sha256', secret)
+    .update(challenge)
+    .digest('hex');
+
+  const provided = Buffer.from(submission.signature, 'hex');
+  const expectedBuf = Buffer.from(expected, 'hex');
+  if (
+    provided.length !== expectedBuf.length ||
+    !crypto.timingSafeEqual(provided, expectedBuf)
+  ) {
+    return false;
+  }
+
+  const digest = crypto.createHash('sha256').update(challenge).digest('hex');
+  const fresh = await replayCache.checkAndSet(digest, FRESHNESS_WINDOW_SECONDS);
+  if (!fresh) {
+    throw new ReplayDetectedError();
+  }
+
+  return true;
 }
 
-export interface HmacWebhookRequest {
-  /** Raw request body exactly as received (before JSON parsing). */
-  body: string;
-  /** Value of the `X-Oracle-Signature` header. */
-  signatureHeader: string | undefined | null;
-  /** Value of the `X-Oracle-Timestamp` header, in seconds since the epoch. */
-  timestampHeader: string | undefined | null;
+export class ReplayDetectedError extends Error {
+  readonly status = 401;
+  constructor() {
+    super('replay detected');
+    this.name = 'ReplayDetectedError';
+  }
 }
 
-export type HmacVerifyResult = { ok: true } | { ok: false; status: 401; reason: string };
-
-/**
- * Verify the HMAC-SHA256 signature of an off-chain oracle webhook request (#224).
- *
- * Rejects with HTTP 401 when the signature header is missing/malformed, the timestamp is
- * missing/invalid, the timestamp falls outside the 300-second tolerance window, or the digest
- * does not match the expected HMAC of `<timestamp>.<body>`.
- */
-export function verifyOracleWebhookHmac(
-  request: HmacWebhookRequest,
+export async function verifyOracleWebhookHmac(
+  payload: string,
+  signature: string,
   secret: string,
-  computeHmacHex: (secret: string, payload: string) => string,
-  now: number = Date.now(),
-): HmacVerifyResult {
-  const reject = (reason: string): HmacVerifyResult => ({ ok: false, status: 401, reason });
+): Promise<boolean> {
+  const expected = crypto
+    .createHmac('sha256', secret)
+    .update(payload)
+    .digest('hex');
 
-  const provided = parseOracleSignatureHeader(request.signatureHeader);
-  if (!provided) {
-    return reject("missing or malformed X-Oracle-Signature header");
-  }
-
-  const rawTimestamp = request.timestampHeader?.trim();
-  if (!rawTimestamp || !/^\d+$/.test(rawTimestamp)) {
-    return reject("missing or malformed X-Oracle-Timestamp header");
-  }
-  const timestampSeconds = Number(rawTimestamp);
-  const nowSeconds = Math.floor(now / 1000);
-  if (Math.abs(nowSeconds - timestampSeconds) > MAX_HMAC_AGE_SECONDS) {
-    return reject("timestamp outside the replay tolerance window");
+  const provided = Buffer.from(signature, 'hex');
+  const expectedBuf = Buffer.from(expected, 'hex');
+  if (
+    provided.length !== expectedBuf.length ||
+    !crypto.timingSafeEqual(provided, expectedBuf)
+  ) {
+    return false;
   }
 
-  const expected = computeHmacHex(secret, hmacPayload(rawTimestamp, request.body)).toLowerCase();
-  if (!timingSafeEqualHex(expected, provided)) {
-    return reject("signature does not match the request body");
+  const digest = crypto.createHash('sha256').update(payload).digest('hex');
+  const fresh = await replayCache.checkAndSet(digest, FRESHNESS_WINDOW_SECONDS);
+  if (!fresh) {
+    throw new ReplayDetectedError();
   }
-  return { ok: true };
+
+  return true;
 }

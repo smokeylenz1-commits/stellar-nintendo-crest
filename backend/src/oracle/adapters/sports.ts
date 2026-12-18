@@ -33,11 +33,23 @@ export interface SportsMarket {
   tieRule: "void" | "yes" | "no";
   /** How the market treats a postponed or cancelled game. */
   abandonedRule: "void" | "manual";
+  /** Optional team alias mappings (e.g. "Man Utd" -> "Manchester United"). */
+  teamAliases?: Record<string, string>;
 }
 
 export const MIN_CONFIRMATIONS = 2;
 
 const normalise = (s: string) => s.trim().toLowerCase().replace(/\s+/g, " ");
+
+/** Normalises a team name, resolving any configured alias before comparison. */
+function normaliseTeam(name: string, aliases?: Record<string, string>): string {
+  const key = normalise(name);
+  if (!aliases) return key;
+  for (const [alias, canonical] of Object.entries(aliases)) {
+    if (normalise(alias) === key) return normalise(canonical);
+  }
+  return key;
+}
 
 /** Maps a final score to the market outcome, or `undefined` when it matches neither team. */
 export function outcomeForScore(
@@ -49,8 +61,9 @@ export function outcomeForScore(
 ): Outcome | undefined {
   if (homeScore === awayScore) return undefined;
   const winner = homeScore > awayScore ? homeTeam : awayTeam;
-  if (normalise(winner) === normalise(market.yesTeam)) return "YES";
-  if (normalise(winner) === normalise(market.noTeam)) return "NO";
+  const winnerKey = normaliseTeam(winner, market.teamAliases);
+  if (winnerKey === normaliseTeam(market.yesTeam, market.teamAliases)) return "YES";
+  if (winnerKey === normaliseTeam(market.noTeam, market.teamAliases)) return "NO";
   return undefined;
 }
 
@@ -67,8 +80,20 @@ export function resolveSportsGame(market: SportsMarket, feeds: SportsFeedPayload
     return { status: "manual", reason: "no verified feeds for game" };
   }
 
-  const abandoned = relevant.find((f) => f.status === "postponed" || f.status === "cancelled");
-  if (abandoned) {
+  const abandonedSources = new Set(
+    relevant.filter((f) => f.status === "postponed" || f.status === "cancelled").map((f) => f.source),
+  );
+  const finalSources = new Set(relevant.filter((f) => f.status === "final").map((f) => f.source));
+
+  if (abandonedSources.size > 0 && finalSources.size > 0) {
+    return { status: "manual", reason: "conflicting game status across verified feeds" };
+  }
+
+  if (abandonedSources.size > 0) {
+    if (abandonedSources.size < MIN_CONFIRMATIONS) {
+      return { status: "manual", reason: `need ${MIN_CONFIRMATIONS} verified feeds from distinct sources` };
+    }
+    const abandoned = relevant.find((f) => f.status === "postponed" || f.status === "cancelled")!;
     if (market.abandonedRule === "void") {
       return { status: "void", reason: `game ${abandoned.status}` };
     }

@@ -24,12 +24,15 @@ export interface MarketSubmitter {
 
 const MIN_SOURCES = 3;
 const MAX_DEVIATION = 0.03;
+const DEFAULT_SOURCE_TIMEOUT_MS = 5000;
 
 export class PriceAggregator {
   private sources: PriceSource[];
+  private sourceTimeoutMs: number;
 
-  constructor(sources: PriceSource[]) {
+  constructor(sources: PriceSource[], sourceTimeoutMs: number = DEFAULT_SOURCE_TIMEOUT_MS) {
     this.sources = sources;
+    this.sourceTimeoutMs = sourceTimeoutMs;
   }
 
   private static median(values: number[]): number {
@@ -40,11 +43,23 @@ export class PriceAggregator {
       : sorted[mid];
   }
 
+  private async fetchWithTimeout(source: PriceSource): Promise<number> {
+    const signal = AbortSignal.timeout(this.sourceTimeoutMs);
+    return await Promise.race([
+      source.fetchPrice(),
+      new Promise<number>((_, reject) => {
+        signal.addEventListener('abort', () => {
+          reject(new Error(`PriceAggregator: source ${source.name} timed out after ${this.sourceTimeoutMs}ms`));
+        });
+      }),
+    ]);
+  }
+
   async aggregate(): Promise<AggregatedPrice> {
     const results = await Promise.allSettled(
       this.sources.map(async (source) => ({
         name: source.name,
-        price: await source.fetchPrice(),
+        price: await this.fetchWithTimeout(source),
       })),
     );
 
@@ -112,6 +127,7 @@ export class OracleDaemon extends EventEmitter {
   private config: OracleDaemonConfig;
   private timer: NodeJS.Timeout | null = null;
   private running = false;
+  private inFlightTick: Promise<void> | null = null;
 
   constructor(config: OracleDaemonConfig) {
     super();
@@ -124,15 +140,28 @@ export class OracleDaemon extends EventEmitter {
     this.emit('submitted', aggregated);
   }
 
+  private emitError(err: unknown): void {
+    if (this.listenerCount('error') === 0) {
+      console.error('[OracleDaemon] unhandled error:', err);
+      return;
+    }
+    this.emit('error', err);
+  }
+
   start(): void {
     if (this.running) return;
     this.running = true;
     const loop = async () => {
       if (!this.running) return;
-      try {
-        await this.tick();
-      } catch (err) {
-        this.emit('error', err);
+      if (!this.inFlightTick) {
+        this.inFlightTick = this.tick().finally(() => {
+          this.inFlightTick = null;
+        });
+        try {
+          await this.inFlightTick;
+        } catch (err) {
+          this.emitError(err);
+        }
       }
       if (this.running) {
         this.timer = setTimeout(loop, this.config.intervalMs);
@@ -141,11 +170,18 @@ export class OracleDaemon extends EventEmitter {
     void loop();
   }
 
-  stop(): void {
+  async stop(): Promise<void> {
     this.running = false;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
+    }
+    if (this.inFlightTick) {
+      try {
+        await this.inFlightTick;
+      } catch {
+        // errors are surfaced via emitError in the loop
+      }
     }
   }
 
