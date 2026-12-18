@@ -41,12 +41,13 @@ export async function reviewSubmission(sub: PendingSubmission, deps: ChallengerD
     return { action: "expired", marketId: sub.marketId };
   }
 
+  const results = await Promise.allSettled(
+    deps.adaptersFor(sub.category).map((adapter) => adapter.fetchOutcome(sub.marketId))
+  );
   const answers: Outcome[] = [];
-  for (const adapter of deps.adaptersFor(sub.category)) {
-    try {
-      answers.push(await adapter.fetchOutcome(sub.marketId));
-    } catch {
-      // An adapter that cannot answer is ignored. The others still decide.
+  for (const result of results) {
+    if (result.status === "fulfilled") {
+      answers.push(result.value);
     }
   }
   if (answers.length === 0) {
