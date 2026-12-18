@@ -16,22 +16,6 @@ provider "cloudflare" {
 
 # ── Variables ──────────────────────────────────────────────────────────────────
 
-variable "cloudflare_api_token" {
-  description = "Cloudflare API token with WAF and Firewall rules permissions."
-  type        = string
-  sensitive   = true
-}
-
-variable "zone_id" {
-  description = "Cloudflare Zone ID for the iPredict domain."
-  type        = string
-}
-
-variable "account_id" {
-  description = "Cloudflare Account ID."
-  type        = string
-}
-
 # ── 1. WAF Custom Rule — block known malicious user agents ──────────────────
 #
 # Acceptance criterion: "Block known malicious user agents and tor exit nodes
