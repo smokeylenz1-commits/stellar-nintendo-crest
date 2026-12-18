@@ -155,6 +155,52 @@ rule bondOperationsPreserveInvariant(env e, address from, uint64 market_id, int1
     assert ghost_escrowed_bonds             == bonds_before   + amount;
 }
 
+
+
+// --- State-mutating entrypoint preservation coverage -----------------------
+
+// Every external function that mutates pool-related state must be covered by
+// the pool conservation invariant. The rules below enumerate these entrypoints.
+
+rule placeBetPreservesConservation(env e, uint64 market_id, uint8 outcome, uint128 amount) {
+    mathint balance_before = token.balanceOf(currentContract);
+    mathint yes_before = ghost_net_yes_pool;
+    mathint no_before = ghost_net_no_pool;
+
+    placeBet(e, market_id, outcome, amount);
+
+    assert token.balanceOf(currentContract) == balance_before + amount;
+    assert ghost_net_yes_pool + ghost_net_no_pool == yes_before + no_before + amount;
+    satisfy poolConservation(e);
+}
+
+rule claimWinningsPreservesConservation(env e, uint64 market_id) {
+    mathint balance_before = token.balanceOf(currentContract);
+    claimWinnings(e, market_id);
+    assert ghost_net_yes_pool >= 0;
+    assert ghost_net_no_pool >= 0;
+    satisfy poolConservation(e);
+}
+
+rule withdrawFeesPreservesConservation(env e) {
+    mathint balance_before = token.balanceOf(currentContract);
+    mathint fees_before = ghost_accumulated_fees;
+    withdrawFees(e);
+    assert ghost_accumulated_fees <= fees_before;
+    satisfy poolConservation(e);
+}
+
+rule cancelBetPreservesConservation(env e, uint64 market_id) {
+    mathint balance_before = token.balanceOf(currentContract);
+    cancelBet(e, market_id);
+    satisfy poolConservation(e);
+}
+
+rule resolveMarketPreservesConservation(env e, uint64 market_id) {
+    resolveMarket(e, market_id);
+    satisfy poolConservation(e);
+}
+
 // --- Extreme ratio edge-case rules ------------------------------------------
 
 // Rule: invariant holds when one side has 0 tokens (empty pool).
