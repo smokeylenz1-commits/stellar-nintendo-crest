@@ -36,5 +36,8 @@ COPY --from=builder --chown=appuser:appuser /app/package.json ./package.json
 
 USER appuser
 
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD wget -qO- http://localhost:3000/health 2>/dev/null || exit 1
+
 # Indexer daemon entrypoint
 CMD ["node", "dist/indexer.js"]
