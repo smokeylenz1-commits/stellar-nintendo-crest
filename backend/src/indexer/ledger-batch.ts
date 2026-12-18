@@ -1,5 +1,6 @@
 import { Pool, PoolClient } from 'pg';
 import { logger } from '../utils/logger';
+import { Registry, Gauge, Histogram, Counter } from 'prom-client';
 
 /**
  * PostgreSQL connection pool for the indexer runner.
@@ -179,6 +180,43 @@ const sequenceGaps = new Counter({
   registers: [indexerMetrics],
 });
 
+/**
+ * Bounded-concurrency / backpressure metrics (#439).
+ *
+ * `indexer_batch_size` records how many events each flushed batch carried so operators can see
+ * whether bursts are being split at {@link MAX_BATCH_EVENTS}. `indexer_batch_flush_duration_ms`
+ * tracks how long each flush takes, and `indexer_backpressure_pauses_total` counts how often RPC
+ * polling was paused because pending batches hit {@link MAX_PENDING_BATCHES}.
+ */
+const batchSize = new Histogram({
+  name: 'indexer_batch_size',
+  help: 'Number of events carried by each flushed ledger batch.',
+  buckets: [1, 10, 50, 100, 250, 500, 1000],
+  registers: [indexerMetrics],
+});
+
+const batchFlushDuration = new Histogram({
+  name: 'indexer_batch_flush_duration_ms',
+  help: 'Time spent flushing one ledger batch to the database, in milliseconds.',
+  buckets: [1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000],
+  registers: [indexerMetrics],
+});
+
+const backpressurePauses = new Counter({
+  name: 'indexer_backpressure_pauses_total',
+  help: 'Total number of times RPC polling was paused due to pending batch backpressure.',
+  registers: [indexerMetrics],
+});
+
+/** Maximum number of events accumulated in a single batch before it is flushed (#439). */
+export const MAX_BATCH_EVENTS = 500;
+
+/** Maximum number of pending (unflushed) batches before RPC polling is paused (#439). */
+export const MAX_PENDING_BATCHES = 4;
+
+/** Maximum age of a partial batch before it is flushed so low-traffic ledgers stay real-time (#439). */
+export const MAX_BATCH_WAIT_MS = 1000;
+
 /** Records the chain tip so lag can be computed against the latest applied ledger. */
 export function observeChainTip(sequence: number): void {
   chainTipLedger.set(sequence);
@@ -206,6 +244,103 @@ export async function timeEventIngest<T>(eventType: string, work: () => Promise<
 }
 
 /**
+ * Bounded, backpressure-aware batch accumulator (#439).
+ *
+ * Events are buffered up to {@link MAX_BATCH_EVENTS}; once full (or once the oldest buffered
+ * event has waited {@link MAX_BATCH_WAIT_MS}) the batch is handed to the flush callback. At most
+ * {@link MAX_PENDING_BATCHES} batches may be in flight at once; when that limit is reached the
+ * accumulator signals backpressure so the caller can pause RPC polling until a flush completes.
+ */
+export class LedgerBatchAccumulator {
+  private buffer: LedgerBatchEntry[] = [];
+  private pending = 0;
+  private flushTimer: NodeJS.Timeout | null = null;
+  private paused = false;
+
+  constructor(
+    private readonly flush: (entries: LedgerBatchEntry[]) => Promise<void>,
+    private readonly maxBatchEvents: number = MAX_BATCH_EVENTS,
+    private readonly maxPendingBatches: number = MAX_PENDING_BATCHES,
+    private readonly maxBatchWaitMs: number = MAX_BATCH_WAIT_MS,
+  ) {}
+
+  /** True when pending batches have reached the high-water mark and polling should pause. */
+  get isBackpressured(): boolean {
+    return this.paused;
+  }
+
+  /** Number of batches currently awaiting flush. */
+  get pendingBatches(): number {
+    return this.pending;
+  }
+
+  /** Number of events currently buffered in the open batch. */
+  get bufferedEvents(): number {
+    return this.buffer.length;
+  }
+
+  /**
+   * Adds an event to the open batch. Returns `false` when the caller should pause RPC polling
+   * because pending batches have reached {@link maxPendingBatches}.
+   */
+  add(entry: LedgerBatchEntry): boolean {
+    this.buffer.push(entry);
+    if (this.buffer.length >= this.maxBatchEvents) {
+      void this.flushBuffer();
+    } else if (this.flushTimer === null) {
+      this.flushTimer = setTimeout(() => {
+        this.flushTimer = null;
+        void this.flushBuffer();
+      }, this.maxBatchWaitMs);
+      if (typeof this.flushTimer.unref === 'function') this.flushTimer.unref();
+    }
+    return !this.paused;
+  }
+
+  /** Flushes any buffered events immediately (e.g. on shutdown). */
+  async drain(): Promise<void> {
+    if (this.flushTimer !== null) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    await this.flushBuffer();
+  }
+
+  private async flushBuffer(): Promise<void> {
+    if (this.buffer.length === 0) return;
+    if (this.flushTimer !== null) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    const entries = this.buffer;
+    this.buffer = [];
+    this.pending += 1;
+    if (this.pending >= this.maxPendingBatches && !this.paused) {
+      this.paused = true;
+      backpressurePauses.inc();
+      logger.warn('Indexer backpressure engaged: pausing RPC polling', {
+        pendingBatches: this.pending,
+        maxPendingBatches: this.maxPendingBatches,
+      });
+    }
+    batchSize.observe(entries.length);
+    const end = batchFlushDuration.startTimer();
+    try {
+      await this.flush(entries);
+    } finally {
+      end();
+      this.pending -= 1;
+      if (this.paused && this.pending < this.maxPendingBatches) {
+        this.paused = false;
+        logger.info('Indexer backpressure released: resuming RPC polling', {
+          pendingBatches: this.pending,
+        });
+      }
+    }
+  }
+}
+
+/**
  * Ensures `sequence` directly follows `previous`. When a gap is detected, every missed sequence
  * is fetched and applied in order before returning, so state never advances past a hole. If the
  * gap cannot be closed within {@link MAX_GAP_RETRIES} attempts, a critical alert is logged and
@@ -219,126 +354,4 @@ export async function ensureSequenceContinuity(
   if (previous === undefined || sequence === previous + 1) return;
 
   if (sequence <= previous) {
-    // Re-processing an already applied ledger is harmless; nothing to backfill.
-    return;
-  }
-
-  sequenceGaps.inc();
-  const missed: number[] = [];
-  for (let s = previous + 1; s < sequence; s++) missed.push(s);
-
-  console.warn(
-    `[indexer] ledger sequence gap detected: expected ${previous + 1}, got ${sequence}; ` +
-      `fetching missed sequences ${missed[0]}..${missed[missed.length - 1]}`,
-  );
-
-  for (const missedSequence of missed) {
-    let lastError: unknown;
-    let resolved = false;
-    for (let attempt = 1; attempt <= MAX_GAP_RETRIES; attempt++) {
-      try {
-        await fetchLedger(missedSequence);
-        resolved = true;
-        break;
-      } catch (err) {
-        lastError = err;
-        console.warn(
-          `[indexer] failed to fetch missed ledger ${missedSequence} ` +
-            `(attempt ${attempt}/${MAX_GAP_RETRIES}): ${String(err)}`,
-        );
-      }
-    }
-    if (!resolved) {
-      console.error(
-        `[indexer] CRITICAL: unresolved ledger sequence gap at ${missedSequence} ` +
-          `after ${MAX_GAP_RETRIES} attempts; refusing to advance checkpoint past ${previous}.`,
-        lastError,
-      );
-      throw new Error(
-        `Unresolved ledger sequence gap at ${missedSequence} after ${MAX_GAP_RETRIES} attempts`,
-      );
-    }
-  }
-}
-
-/**
- * Writes every event of one ledger in a single transaction. Rows are grouped per table, so each
- * table gets one multi-row statement instead of one statement per event.
- *
- * Partitioned tables are written through their parent table, so partitioning stays transparent to
- * callers and no query changes are required. Lock-ordered tables are sorted by their lock key so
- * concurrent transactions acquire row locks deterministically and cannot deadlock (#254).
- */
-export async function persistLedgerBatch(entries: LedgerBatchEntry[]): Promise<void> {
-  if (entries.length === 0) {
-    return;
-  }
-
-  await store.transaction(async (tx) => {
-    for (const [table, rows] of byTable) {
-      await tx.upsertMany(table, orderForLocking(table, rows));
-    }
-  });
-}
-
-/**
- * One itemized tax-reporting record (#247). Mirrors the columns required by the export:
- * date, tx hash, type, asset, amount, fee, and net payout, plus a USD historical estimate.
- */
-export interface TaxLedgerRecord {
-  date: string;
-  txHash: string;
-  type: string;
-  asset: string;
-  amount: string;
-  fee: string;
-  netPayout: string;
-  usdValue: string;
-}
-
-const CSV_COLUMNS: (keyof TaxLedgerRecord)[] = [
-  'date',
-  'txHash',
-  'type',
-  'asset',
-  'amount',
-  'fee',
-  'netPayout',
-  'usdValue',
-];
-
-/** Escapes a single CSV field per RFC 4180 (quotes doubled, wrapped when needed). */
-function csvField(value: string): string {
-  if (/[",\n\r]/.test(value)) {
-    return `"${value.replace(/"/g, '""')}"`;
-  }
-  return value;
-}
-
-/**
- * Streams itemized tax records as CSV or JSON without buffering the full history in memory.
- * Records are pulled lazily from `source` and written one at a time to `sink`, so arbitrarily
- * large histories can be exported with constant memory.
- */
-export async function streamTaxExport(
-  source: AsyncIterable<TaxLedgerRecord>,
-  sink: { write(chunk: string): void | Promise<void> },
-  format: 'csv' | 'json',
-): Promise<void> {
-  if (format === 'csv') {
-    await sink.write(CSV_COLUMNS.join(',') + '\n');
-    for await (const record of source) {
-      const line = CSV_COLUMNS.map((col) => csvField(record[col])).join(',');
-      await sink.write(line + '\n');
-    }
-    return;
-  }
-
-  await sink.write('[');
-  let first = true;
-  for await (const record of source) {
-    await sink.write((first ? '' : ',') + JSON.stringify(record));
-    first = false;
-  }
-  await sink.write(']');
-}
+    // Re-proc

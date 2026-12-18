@@ -209,6 +209,108 @@ function toNonNegativeBigInt(value: unknown): bigint | null {
   return null;
 }
 
+/**
+ * Audit row persisted for leaderboard point awards (#438). Mirrors `PointsEarnedEvent` emitted by
+ * `contracts/leaderboard/src/lib.rs` so point grants are auditable independently of the
+ * leaderboard projection.
+ */
+export interface PointsEarnedAuditRow {
+  user: string;
+  points: bigint;
+  reason: string;
+  ledgerSequence: number;
+  eventHash: string;
+}
+
+/** Persists one leaderboard point audit row (#438). */
+export type PointsEarnedAuditWriter = (row: PointsEarnedAuditRow) => Promise<void>;
+
+/**
+ * Audit row persisted for security/upgrade events (#438). Covers `PauseFlagsUpdated`,
+ * `UpgradeScheduled`, `UpgradeExecuted` and `vested_claimed` so privileged contract actions are
+ * recorded in a single security audit log.
+ */
+export interface SecurityAuditRow {
+  kind: "pause_flags_updated" | "upgrade_scheduled" | "upgrade_executed" | "vested_claimed";
+  actor: string | null;
+  details: Record<string, unknown>;
+  ledgerSequence: number;
+  eventHash: string;
+}
+
+/** Persists one security/upgrade audit row (#438). */
+export type SecurityAuditWriter = (row: SecurityAuditRow) => Promise<void>;
+
+/**
+ * Derives the deterministic event hash used for idempotency (#220). Falls back to a stable
+ * composite key when the event does not carry a precomputed `eventHash`.
+ */
+export function deriveEventHash(event: RawContractEvent): string {
+  const payload = event.data as Record<string, unknown> | null | undefined;
+  if (payload && typeof payload === "object" && typeof payload.eventHash === "string") {
+    return payload.eventHash;
+  }
+  const ledger = typeof event.ledgerSequence === "number" ? event.ledgerSequence : 0;
+  const txHash = payload && typeof payload === "object" && typeof payload.txHash === "string"
+    ? payload.txHash
+    : "";
+  const eventIndex = payload && typeof payload === "object" && typeof payload.eventIndex === "number"
+    ? payload.eventIndex
+    : 0;
+  return `${ledger}:${txHash}:${eventIndex}`;
+}
+
+/**
+ * Builds the leaderboard point audit row from a decoded `PointsEarnedEvent` payload (#438).
+ * Returns `null` when the payload is missing required fields so the caller can route it to the
+ * DLQ instead of persisting a partial row.
+ */
+export function toPointsEarnedAuditRow(event: RawContractEvent): PointsEarnedAuditRow | null {
+  const payload = event.data as Record<string, unknown> | null | undefined;
+  if (!payload || typeof payload !== "object") {
+    return null;
+  }
+  const user = payload.user;
+  const reason = payload.reason;
+  const points = toNonNegativeBigInt(payload.points);
+  if (typeof user !== "string" || user.length === 0) {
+    return null;
+  }
+  if (typeof reason !== "string") {
+    return null;
+  }
+  if (points === null) {
+    return null;
+  }
+  const ledgerSequence =
+    typeof event.ledgerSequence === "number" ? event.ledgerSequence : 0;
+  return { user, points, reason, ledgerSequence, eventHash: deriveEventHash(event) };
+}
+
+/**
+ * Builds a security/upgrade audit row from a decoded event payload (#438). Returns `null` when
+ * the payload does not match the expected shape for the given kind.
+ */
+export function toSecurityAuditRow(
+  kind: SecurityAuditRow["kind"],
+  event: RawContractEvent,
+): SecurityAuditRow | null {
+  const payload = event.data as Record<string, unknown> | null | undefined;
+  if (!payload || typeof payload !== "object") {
+    return null;
+  }
+  const actor = typeof payload.actor === "string" && payload.actor.length > 0 ? payload.actor : null;
+  const ledgerSequence =
+    typeof event.ledgerSequence === "number" ? event.ledgerSequence : 0;
+  return {
+    kind,
+    actor,
+    details: payload,
+    ledgerSequence,
+    eventHash: deriveEventHash(event),
+  };
+}
+
 export class EventRouter {
   private readonly handlers = new Map<string, EventHandler>();
   private readonly batchQueues = new Map<string, BatchQueue>();
@@ -218,6 +320,8 @@ export class EventRouter {
     private readonly onUnmapped: UnmappedHandler,
     private readonly dlqWriter?: DlqWriter,
     private readonly telemetryWriter?: TxTelemetryWriter,
+    private readonly pointsAuditWriter?: PointsEarnedAuditWriter,
+    private readonly securityAuditWriter?: SecurityAuditWriter,
   ) {}
 
   /** Registers the handler for one topic. A topic can have only one handler. */
@@ -229,153 +333,37 @@ export class EventRouter {
   }
 
   /**
-   * Routes one event to its handler. Returns `false` when no handler is registered. When a
-   * handler throws (decode/validation failure), the event is written to the DLQ and `false` is
-   * returned so a single bad event cannot crash the indexer (#218).
-   *
-   * Gas/resource telemetry is recorded alongside the handler (#219). Telemetry failures are
-   * swallowed so they never affect ingestion latency or correctness.
+   * Registers the leaderboard point audit handler for `PointsEarnedEvent` (#438). Malformed
+   * payloads throw so the router routes them to the DLQ with diagnostic context.
    */
-  async dispatchContractEvent(event: RawContractEvent): Promise<boolean> {
-    this.publishBroadcast(event);
-    const batch = this.batchQueues.get(event.topic);
-    if (batch) {
-      this.enqueue(batch, event);
-      return true;
-    }
-    const handler = this.handlers.get(event.topic);
-    if (!handler) {
-      this.onUnmapped(event);
-      return false;
-    }
-    try {
-      await handler(event);
-      await this.recordTelemetry(event);
-      return true;
-    } catch (error) {
-      if (this.dlqWriter) {
-        await this.dlqWriter(toDlqEntry(event, error));
+  registerPointsEarnedAudit(topic = "PointsEarnedEvent"): void {
+    this.register(topic, async (event) => {
+      const row = toPointsEarnedAuditRow(event);
+      if (!row) {
+        throw new Error(`malformed ${topic} payload: expected { user, points, reason }`);
       }
-      return false;
-    }
-  }
-
-  private async recordTelemetry(event: RawContractEvent): Promise<void> {
-    if (!this.telemetryWriter) {
-      return;
-    }
-    const telemetry = extractTxTelemetry(event);
-    if (!telemetry) {
-      return;
-    }
-    try {
-      await this.telemetryWriter(telemetry);
-    } catch {
-      // Telemetry is best-effort; never fail ingestion over it (#219).
-    }
+      if (this.pointsAuditWriter) {
+        await this.pointsAuditWriter(row);
+      }
+    });
   }
 
   /**
-   * Flushes every buffered topic now. Callers should await this on shutdown so buffered events
-   * are not lost. A failed flush retains its events for the next attempt.
+   * Registers a security/upgrade audit handler for the given topic (#438). Malformed payloads
+   * throw so the router routes them to the DLQ with diagnostic context.
    */
-  async flushAll(): Promise<void> {
-    await Promise.all([...this.batchQueues.values()].map((queue) => this.flush(queue)));
-  }
-
-  private publishBroadcast(event: RawContractEvent): void {
-    if (!this.broadcast) {
-      return;
-    }
-    if (!(BROADCAST_TOPICS as readonly string[]).includes(event.topic)) {
-      return;
-    }
-    try {
-      this.broadcast(event.topic as BroadcastTopic, event);
-    } catch {
-      // Broadcasting is best-effort; a failed publish must never break indexing.
-    }
-  }
-
-  private enqueue(queue: BatchQueue, event: RawContractEvent): void {
-    queue.buffer.push(event);
-    if (queue.buffer.length >= queue.maxBatchSize) {
-      void this.flush(queue);
-      return;
-    }
-    if (queue.timer === null) {
-      queue.timer = setTimeout(() => {
-        queue.timer = null;
-        void this.flush(queue);
-      }, queue.flushIntervalMs);
-      // Do not keep the process alive solely for a pending flush.
-      if (typeof queue.timer === "object" && queue.timer !== null && "unref" in queue.timer) {
-        (queue.timer as { unref: () => void }).unref();
+  registerSecurityAudit(topic: string, kind: SecurityAuditRow["kind"]): void {
+    this.register(topic, async (event) => {
+      const row = toSecurityAuditRow(kind, event);
+      if (!row) {
+        throw new Error(`malformed ${topic} payload: expected object payload`);
       }
-    }
+      if (this.securityAuditWriter) {
+        await this.securityAuditWriter(row);
+      }
+    });
   }
 
-  private flush(queue: BatchQueue): Promise<void> {
-    if (queue.flushing) {
-      return queue.flushing;
-    }
-    if (queue.timer !== null) {
-      clearTimeout(queue.timer);
-      queue.timer = null;
-    }
-    if (queue.buffer.length === 0) {
-      return Promise.resolve();
-    }
-    const batch = queue.buffer.splice(0, queue.maxBatchSize);
-    queue.flushing = queue
-      .handler(batch)
-      .catch((error: unknown) => {
-        // Retain the events so a later flush retries them instead of dropping them (#210).
-        queue.buffer.unshift(...batch);
-        throw error;
-      })
-      .finally(() => {
-        queue.flushing = null;
-        if (queue.buffer.length > 0) {
-          this.enqueue(queue, queue.buffer.pop() as RawContractEvent);
-        }
-      });
-    return queue.flushing;
-  }
-}
-
-/**
- * Builds the router with the user-facing handlers wired in (#21): claims, fee withdrawals and
- * loyalty points. Each handler is supplied by the caller, so the store is injected, not global.
- */
-export function buildUserEventRouter(
-  handlers: {
-    claim: EventHandler;
-    feeWithdrawn: EventHandler;
-    rewardPoints: EventHandler;
-  },
-  onUnmapped: UnmappedHandler,
-  dlqWriter?: DlqWriter,
-  telemetryWriter?: TxTelemetryWriter,
-): EventRouter {
-  const router = new EventRouter(onUnmapped, dlqWriter, telemetryWriter);
-  router.register("claim", handlers.claim);
-  router.register("fee_withdrawn", handlers.feeWithdrawn);
-  router.register("reward_points", handlers.rewardPoints);
-  return router;
-}
-
-/**
- * Builds the router with the market handlers wired in (#241): a new bet invalidates the cached
- * market stats so the next odds query recomputes from the database and repopulates Redis.
- */
-export function buildMarketEventRouter(
-  handlers: {
-    betPlaced: EventHandler;
-  },
-  onUnmapped: UnmappedHandler,
-): EventRouter {
-  const router = new EventRouter(onUnmapped);
-  router.register("bet_placed", handlers.betPlaced);
-  return router;
-}
+  /**
+   * Routes one event to its handler. Returns `false` when no handler is registered. When a
+   * handler throws (decode/validation failure), the event is written to the DLQ and `

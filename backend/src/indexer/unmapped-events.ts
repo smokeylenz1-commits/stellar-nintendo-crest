@@ -61,3 +61,18 @@ export async function withDlq<T>(
     return undefined;
   }
 }
+
+/**
+ * Route a malformed ScVal payload to the DLQ with diagnostic context.
+ * Used by event-schema decoders when Zod validation or scValToNative
+ * decoding fails for a known event type.
+ */
+export async function recordMalformedScVal(
+  event: UnmappedEvent,
+  error: unknown,
+  db: Pool = pool,
+): Promise<void> {
+  const detail = error instanceof Error ? error.message : String(error);
+  const reason = `Malformed ScVal payload for ${event.topic}: ${detail}`;
+  await recordUnmappedEvent({ ...event, reason }, db);
+}

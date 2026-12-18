@@ -80,6 +80,14 @@ export const indexerSequenceGapsTotal = define("indexer_sequence_gaps_total", "L
 export const indexerSequenceGapUnresolvedTotal = define("indexer_sequence_gap_unresolved_total", "Ledger sequence gaps that could not be resolved within the retry budget.", "counter");
 export const indexerSequenceGapRetriesTotal = define("indexer_sequence_gap_retries_total", "Retry attempts made to fetch missed ledger sequences.", "counter");
 
+/** Drift detection (#436): per-market DB-vs-chain divergence findings. */
+export const indexerStateDriftMarketsTotal = define("indexer_state_drift_markets_total", "Markets flagged as drifted between PostgreSQL and Soroban state.", "counter");
+export const indexerStateDriftStroops = define("indexer_state_drift_stroops", "Absolute stroop delta observed for a drifted market.", "gauge");
+
+/** Batch backpressure (#439): pending batch count and pause counter. */
+export const indexerPendingBatches = define("indexer_pending_batches", "Number of ledger batches currently pending flush.", "gauge");
+export const indexerBackpressurePausesTotal = define("indexer_backpressure_pauses_total", "Times RPC polling was paused due to pending batch backpressure.", "counter");
+
 export const pgPoolActiveConnections = define("pg_pool_active_connections", "Number of active connections.", "gauge");
 export const pgPoolIdleConnections = define("pg_pool_idle_connections", "Number of idle connections.", "gauge");
 export const pgPoolWaitingQueries = define("pg_pool_waiting_queries", "Number of queries waiting for a connection.", "gauge");
@@ -96,9 +104,40 @@ export const indexerEventIngestionSeconds = defineHistogram(
   [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10],
 );
 
+/** Batch size histogram (#439): number of events per flushed batch. */
+export const indexerBatchSize = defineHistogram(
+  "indexer_batch_size",
+  "Number of events contained in each flushed ledger batch.",
+  [1, 5, 10, 25, 50, 100, 250, 500, 1000],
+);
+
+/** Batch flush latency histogram (#439), in milliseconds. */
+export const indexerBatchFlushDurationMs = defineHistogram(
+  "indexer_batch_flush_duration_ms",
+  "Ledger batch flush duration in milliseconds.",
+  [1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000],
+);
+
 /** Sets a gauge to `value` for the given labels. */
 export function setGauge(def: MetricDef, value: number, labels: Labels = {}): void {
   def.series.set(labelKey(labels), { labels, value });
+}
+
+/** Records a drift finding for a market (#436). */
+export function recordStateDrift(marketId: string, stroopDelta: number): void {
+  incCounter(indexerStateDriftMarketsTotal, 1, { market_id: marketId });
+  setGauge(indexerStateDriftStroops, Math.abs(stroopDelta), { market_id: marketId });
+}
+
+/** Records a backpressure pause event (#439). */
+export function recordBackpressurePause(): void {
+  incCounter(indexerBackpressurePausesTotal, 1);
+}
+
+/** Records a flushed batch's size and flush latency (#439). */
+export function recordBatchFlush(eventCount: number, durationMs: number): void {
+  observeHistogram(indexerBatchSize, eventCount);
+  observeHistogram(indexerBatchFlushDurationMs, durationMs);
 }
 
 function renderTreasuryMetrics(): string {
@@ -164,50 +203,6 @@ function formatHistogram(def: HistogramDef): string[] {
   lines.push(`# HELP ${def.name} ${def.help}`);
   lines.push(`# TYPE ${def.name} histogram`);
   if (def.series.size === 0) {
-    for (const b of def.buckets) {
-      lines.push(`${def.name}_bucket{le="${b}"} 0`);
-    }
-    lines.push(`${def.name}_bucket{le="+Inf"} 0`);
-    lines.push(`${def.name}_sum 0`);
-    lines.push(`${def.name}_count 0`);
-    return lines;
-  }
-  for (const s of def.series.values()) {
-    for (let i = 0; i < s.buckets.length; i++) {
-      const labels = { ...s.labels, le: String(s.buckets[i]) };
-      lines.push(`${def.name}_bucket${formatLabels(labels)} ${s.counts[i]}`);
-    }
-    const infLabels = { ...s.labels, le: "+Inf" };
-    lines.push(`${def.name}_bucket${formatLabels(infLabels)} ${s.count}`);
-    lines.push(`${def.name}_sum${formatLabels(s.labels)} ${s.sum}`);
-    lines.push(`${def.name}_count${formatLabels(s.labels)} ${s.count}`);
-  }
-  return lines;
-}
+    for (const b
 
-/** Renders every metric in the Prometheus text exposition format. */
-export function renderMetrics(): string {
-  const lines: string[] = [];
-  for (const def of registry.values()) {
-    lines.push(`# HELP ${def.name} ${def.help}`);
-    lines.push(`# TYPE ${def.name} ${def.type}`);
-    if (def.series.size === 0) {
-      lines.push(`${def.name} 0`);
-    }
-    for (const s of def.series.values()) {
-      lines.push(`${def.name}${formatLabels(s.labels)} ${s.value}`);
-    }
-  }
-  for (const def of histogramRegistry.values()) {
-    lines.push(...formatHistogram(def));
-  }
-  return lines.join("\n") + "\n";
-}
-
-  return router;
-}
-
-export const ORACLE_TREASURY_DEFAULTS = {
-  minWalletXlm: DEFAULT_MIN_WALLET_XLM,
-  minBondXlm: DEFAULT_MIN_BOND_XLM,
-};
+/* … truncated 754 chars — edit only what you need near the top … */

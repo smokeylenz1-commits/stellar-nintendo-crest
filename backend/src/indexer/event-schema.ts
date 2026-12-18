@@ -135,6 +135,132 @@ export function parseEventsOrDeadLetter(
 }
 
 /**
+ * Typed event models for the newly emitted contract events (#438).
+ *
+ * Each decoder accepts a Soroban `xdr.ScVal` (or an already-decoded native value) and returns a
+ * strictly typed model, or throws with a diagnostic message so the caller can route the payload
+ * to `dlq_events`.
+ */
+export interface PointsEarnedEvent {
+  user: string;
+  points: bigint;
+  reason: string;
+}
+
+export interface PauseFlagsUpdated {
+  paused: boolean;
+  flags: number;
+}
+
+export interface ClaimBatchEvent {
+  user: string;
+  marketId: string;
+  amount: bigint;
+}
+
+export interface VestedClaimedEvent {
+  user: string;
+  amount: bigint;
+}
+
+export interface UpgradeEvent {
+  wasmHash: string;
+  scheduledAt: bigint;
+}
+
+const toNative = (input: unknown): unknown => {
+  if (input instanceof xdr.ScVal) {
+    return scValToNative(input);
+  }
+  return input;
+};
+
+const asRecord = (value: unknown, label: string): Record<string, unknown> => {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(`${label}: expected object payload`);
+  }
+  return value as Record<string, unknown>;
+};
+
+const requireString = (value: unknown, field: string): string => {
+  if (typeof value !== "string" || value.length === 0) {
+    throw new Error(`${field}: expected non-empty string`);
+  }
+  return value;
+};
+
+const requireBigInt = (value: unknown, field: string): bigint => {
+  if (typeof value === "bigint") return value;
+  if (typeof value === "number" && Number.isInteger(value)) return BigInt(value);
+  if (typeof value === "string" && /^-?\d+$/.test(value)) return BigInt(value);
+  throw new Error(`${field}: expected integer`);
+};
+
+const requireBoolean = (value: unknown, field: string): boolean => {
+  if (typeof value !== "boolean") {
+    throw new Error(`${field}: expected boolean`);
+  }
+  return value;
+};
+
+const requireAddress = (value: unknown, field: string): string => {
+  const str = requireString(value, field);
+  try {
+    Address.fromString(str);
+  } catch {
+    throw new Error(`${field}: invalid Stellar address`);
+  }
+  return str;
+};
+
+export function decodePointsEarnedEvent(input: unknown): PointsEarnedEvent {
+  const native = toNative(input);
+  const rec = asRecord(native, "PointsEarnedEvent");
+  return {
+    user: requireAddress(rec.user, "PointsEarnedEvent.user"),
+    points: requireBigInt(rec.points, "PointsEarnedEvent.points"),
+    reason: requireString(rec.reason, "PointsEarnedEvent.reason"),
+  };
+}
+
+export function decodePauseFlagsUpdated(input: unknown): PauseFlagsUpdated {
+  const native = toNative(input);
+  const rec = asRecord(native, "PauseFlagsUpdated");
+  return {
+    paused: requireBoolean(rec.paused, "PauseFlagsUpdated.paused"),
+    flags: Number(requireBigInt(rec.flags, "PauseFlagsUpdated.flags")),
+  };
+}
+
+export function decodeClaimBatchEvent(input: unknown): ClaimBatchEvent {
+  const native = toNative(input);
+  const rec = asRecord(native, "ClaimBatchEvent");
+  return {
+    user: requireAddress(rec.user, "ClaimBatchEvent.user"),
+    marketId: requireString(rec.marketId, "ClaimBatchEvent.marketId"),
+    amount: requireBigInt(rec.amount, "ClaimBatchEvent.amount"),
+  };
+}
+
+export function decodeVestedClaimedEvent(input: unknown): VestedClaimedEvent {
+  const native = toNative(input);
+  const rec = asRecord(native, "VestedClaimedEvent");
+  return {
+    user: requireAddress(rec.user, "VestedClaimedEvent.user"),
+    amount: requireBigInt(rec.amount, "VestedClaimedEvent.amount"),
+  };
+}
+
+export function decodeUpgradeEvent(input: unknown): UpgradeEvent {
+  const native = toNative(input);
+  const rec = asRecord(native, "UpgradeEvent");
+  return {
+    wasmHash: requireString(rec.wasmHash, "UpgradeEvent.wasmHash"),
+    scheduledAt: requireBigInt(rec.scheduledAt, "UpgradeEvent.scheduledAt"),
+  };
+}
+
+/**
  * Notification storage schema (#253).
  *
  * These DDL statements create the tables that remember a user's communication preferences

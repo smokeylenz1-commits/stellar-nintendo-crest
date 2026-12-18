@@ -48,6 +48,14 @@ export function wsMarketChannelFor(marketId: number): string {
 }
 
 /**
+ * JSON replacer that serializes `bigint` values as decimal strings, matching `serializePayload`
+ * in `dlq-retry.ts`. Without this, `JSON.stringify` throws on bigint stroop totals.
+ */
+function bigintReplacer(_key: string, value: unknown): unknown {
+  return typeof value === "bigint" ? value.toString() : value;
+}
+
+/**
  * Publishes one committed event. Returns `true` when the message was sent, and `false` when the
  * publish failed. It never throws.
  */
@@ -58,7 +66,17 @@ export async function publishCommittedEvent(
   notice: LedgerEventNotice,
 ): Promise<boolean> {
   try {
-    await client.publish(channelFor(topic), JSON.stringify(notice));
+    const payload = JSON.stringify(notice, bigintReplacer);
+    await client.publish(channelFor(topic), payload);
+
+    if (
+      notice.marketId !== undefined &&
+      (BROADCAST_EVENT_TYPES as readonly string[]).includes(notice.type)
+    ) {
+      await client.publish(wsMarketChannelFor(notice.marketId), payload);
+      await invalidateMarketStats(client as unknown as CacheClient, logger, notice.marketId);
+    }
+
     return true;
   } catch (err) {
     logger.warn(

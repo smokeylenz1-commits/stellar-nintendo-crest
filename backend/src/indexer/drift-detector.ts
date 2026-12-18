@@ -25,15 +25,28 @@ export interface DriftDeps {
   chainTotals(marketId: number): Promise<MarketTotalsSnapshot>;
   alert(fields: Record<string, unknown>, message: string): void;
   incDrift(by: number): void;
+  /** Optional per-market drift metric hook (e.g. Prometheus gauge/counter). */
+  recordDrift?(marketId: number, stroops: bigint, kind: DriftKind): void;
+  /** Optional auto-repair hook: schedules a targeted re-index of the market's ledger range. */
+  autoRepair?(marketId: number, fromLedger: number, toLedger: number): Promise<void> | void;
+  /** Returns the creation ledger for a market, used to bound auto-repair re-indexing. */
+  marketCreationLedger?(marketId: number): Promise<number | undefined>;
+  /** Returns the current chain tip ledger, used to bound auto-repair re-indexing. */
+  chainTipLedger?(): Promise<number>;
   random?: () => number;
 }
 
+export type DriftKind = "missing_market" | "totals_mismatch";
+
 export interface DriftFinding {
   marketId: number;
+  kind: DriftKind;
   dbYes: bigint;
   chainYes: bigint;
   dbNo: bigint;
   chainNo: bigint;
+  /** Absolute stroop delta between DB and chain totals. */
+  stroops: bigint;
 }
 
 /** Picks up to `n` distinct items at random without replacement. */
@@ -47,8 +60,13 @@ export function sample<T>(items: T[], n: number, random: () => number = Math.ran
   return out;
 }
 
+function absDiff(a: bigint, b: bigint): bigint {
+  return a >= b ? a - b : b - a;
+}
+
 /**
- * One audit pass. Returns every market whose database totals differ from the chain.
+ * One audit pass. Returns every market whose database totals differ from the chain, or that
+ * exists on-chain but is missing from the database.
  */
 export async function runDriftAudit(deps: DriftDeps): Promise<DriftFinding[]> {
   const ids = sample(await deps.activeMarketIds(), SAMPLE_SIZE, deps.random);
@@ -57,24 +75,57 @@ export async function runDriftAudit(deps: DriftDeps): Promise<DriftFinding[]> {
   for (const marketId of ids) {
     const db = await deps.dbTotals(marketId);
     const chain = await deps.chainTotals(marketId);
-    if (!db) continue;
-    if (db.totalYes !== chain.totalYes || db.totalNo !== chain.totalNo) {
-      findings.push({
+
+    if (!db) {
+      const stroops = chain.totalYes + chain.totalNo;
+      const finding: DriftFinding = {
         marketId,
+        kind: "missing_market",
+        dbYes: 0n,
+        chainYes: chain.totalYes,
+        dbNo: 0n,
+        chainNo: chain.totalNo,
+        stroops,
+      };
+      findings.push(finding);
+      deps.recordDrift?.(marketId, stroops, "missing_market");
+      continue;
+    }
+
+    if (db.totalYes !== chain.totalYes || db.totalNo !== chain.totalNo) {
+      const stroops = absDiff(db.totalYes, chain.totalYes) + absDiff(db.totalNo, chain.totalNo);
+      const finding: DriftFinding = {
+        marketId,
+        kind: "totals_mismatch",
         dbYes: db.totalYes,
         chainYes: chain.totalYes,
         dbNo: db.totalNo,
         chainNo: chain.totalNo,
-      });
+        stroops,
+      };
+      findings.push(finding);
+      deps.recordDrift?.(marketId, stroops, "totals_mismatch");
     }
   }
 
   if (findings.length > 0) {
     deps.incDrift(findings.length);
     deps.alert(
-      { event: "state_drift", markets: findings.map((f) => f.marketId) },
+      {
+        event: "state_drift",
+        markets: findings.map((f) => f.marketId),
+        kinds: findings.map((f) => f.kind),
+      },
       `State drift detected in ${findings.length} sampled market(s)`,
     );
+
+    if (deps.autoRepair) {
+      for (const finding of findings) {
+        const fromLedger = (await deps.marketCreationLedger?.(finding.marketId)) ?? 0;
+        const toLedger = (await deps.chainTipLedger?.()) ?? fromLedger;
+        await deps.autoRepair(finding.marketId, fromLedger, toLedger);
+      }
+    }
   }
   return findings;
 }
