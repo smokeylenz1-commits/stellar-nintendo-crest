@@ -110,6 +110,9 @@ export function buildInsertQuery(
 ): ParameterizedQuery {
   assertSafeIdentifier(table);
   const columns = Object.keys(row);
+  if (columns.length === 0) {
+    throw new Error("buildInsertQuery requires at least one column in row");
+  }
   columns.forEach(assertSafeIdentifier);
   const placeholders = columns.map((_, i) => `$${i + 1}`).join(", ");
   const colList = columns.map((c) => `"${c}"`).join(", ");
@@ -136,6 +139,9 @@ export function buildUpdateQuery(
   assertSafeIdentifier(table);
   assertSafeIdentifier(keyColumn);
   const columns = Object.keys(updates);
+  if (columns.length === 0) {
+    throw new Error("buildUpdateQuery requires at least one column in updates");
+  }
   columns.forEach(assertSafeIdentifier);
   const setClauses = columns.map((c, i) => `"${c}" = $${i + 1}`).join(", ");
   const keyIndex = columns.length + 1;
