@@ -1,5 +1,3 @@
-version: "3.8"
-
 # Synthetic probe monitoring stack for issue #117.
 #
 # Blackbox exporter performs external HTTP probes against the frontend

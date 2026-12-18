@@ -216,7 +216,7 @@ services:
   web:
     build:
       context: ./frontend
-      dockerfile: Dockerfile
+      dockerfile: Dockerfile.api
       target: deps           # install deps only; source is bind-mounted below
     image: ipredict-dev-web
     container_name: ipredict-dev-web
