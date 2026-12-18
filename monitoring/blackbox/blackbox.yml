@@ -61,6 +61,8 @@ modules:
     prober: http
     timeout: 5s
     http:
+      fail_if_body_not_matches_regexp:
+        - '"status"\s*:\s*"healthy"'
       valid_http_versions: ["HTTP/1.1", "HTTP/2.0"]
       valid_status_codes: [200]
       method: POST
