@@ -21,6 +21,7 @@
  *
  * Response:
  *   200 { "purged": true, "result": <Cloudflare API result> }
+ *   400 if the request body is malformed or contains invalid/cross-origin URLs
  *   401 if the Authorization header is missing or invalid
  *   500 if the Cloudflare API call fails
  *
@@ -46,6 +47,47 @@ const DEFAULT_PURGE_URLS = [
   "https://www.ipredict.app/",
 ];
 
+/** Cloudflare's purge_cache API accepts at most 30 files per request. */
+const CLOUDFLARE_MAX_URLS_PER_REQUEST = 30;
+
+/**
+ * Constant-time string comparison compatible with the Edge runtime.
+ * Compares UTF-8 byte lengths and XORs every byte so timing does not leak
+ * information about the secret.
+ */
+function constantTimeEqual(a: string, b: string): boolean {
+  const encoder = new TextEncoder();
+  const aBytes = encoder.encode(a);
+  const bBytes = encoder.encode(b);
+  let diff = aBytes.length ^ bBytes.length;
+  const maxLen = Math.max(aBytes.length, bBytes.length);
+  for (let i = 0; i < maxLen; i++) {
+    diff |= (aBytes[i] ?? 0) ^ (bBytes[i] ?? 0);
+  }
+  return diff === 0;
+}
+
+/**
+ * Validates that a URL is well-formed and belongs to the configured app host.
+ */
+function isAllowedUrl(rawUrl: string, allowedHost: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.host === allowedHost;
+  } catch {
+    return false;
+  }
+}
+
+/** Splits an array into chunks of at most `size` items. */
+function chunk<T>(items: T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
 export async function POST(req: NextRequest): Promise<NextResponse> {
   // ── Authorization ──────────────────────────────────────────────────────────
   const purgeSecret = process.env.CACHE_PURGE_SECRET;
@@ -58,7 +100,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 
   const authHeader = req.headers.get("authorization") ?? "";
   const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : "";
-  if (!token || token !== purgeSecret) {
+  if (!token || !constantTimeEqual(token, purgeSecret)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
@@ -73,56 +115,85 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   }
 
   // ── Parse request body ─────────────────────────────────────────────────────
-  let body: { urls?: string[] } = {};
+  let body: { urls?: unknown } = {};
   try {
     const text = await req.text();
     if (text) body = JSON.parse(text);
   } catch {
-    // malformed JSON — treat as purge-all
+    return NextResponse.json(
+      { error: "Invalid JSON body" },
+      { status: 400 }
+    );
   }
 
-  const urlsToPurge: string[] | undefined = Array.isArray(body.urls) && body.urls.length > 0
-    ? body.urls
-    : undefined;
+  if (body.urls !== undefined && !Array.isArray(body.urls)) {
+    return NextResponse.json(
+      { error: "`urls` must be an array of strings" },
+      { status: 400 }
+    );
+  }
+
+  let urlsToPurge: string[] | undefined;
+  if (Array.isArray(body.urls) && body.urls.length > 0) {
+    const allowedHost = new URL(
+      process.env.NEXT_PUBLIC_APP_URL ?? "https://ipredict.app"
+    ).host;
+
+    const invalid = body.urls.filter(
+      (u): boolean => typeof u !== "string" || !isAllowedUrl(u, allowedHost)
+    );
+    if (invalid.length > 0) {
+      return NextResponse.json(
+        { error: "All URLs must belong to the configured app host", invalid },
+        { status: 400 }
+      );
+    }
+
+    urlsToPurge = body.urls as string[];
+  }
 
   // ── Call Cloudflare Cache Purge API ────────────────────────────────────────
   // Docs: https://developers.cloudflare.com/api/operations/zone-purge
   const cfEndpoint = `https://api.cloudflare.com/client/v4/zones/${zoneId}/purge_cache`;
 
-  const cfPayload = urlsToPurge
-    ? { files: urlsToPurge }                     // selective URL purge
-    : { files: DEFAULT_PURGE_URLS };             // deployment default set
+  const targetUrls = urlsToPurge ?? DEFAULT_PURGE_URLS;
+  const batches = chunk(targetUrls, CLOUDFLARE_MAX_URLS_PER_REQUEST);
 
-  let cfResponse: Response;
-  try {
-    cfResponse = await fetch(cfEndpoint, {
-      method: "POST",
-      headers: {
-        "Authorization": `Bearer ${apiToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(cfPayload),
-    });
-  } catch (err) {
-    return NextResponse.json(
-      { error: "Failed to reach Cloudflare API", detail: String(err) },
-      { status: 502 }
-    );
-  }
+  const results: unknown[] = [];
+  for (const batch of batches) {
+    let cfResponse: Response;
+    try {
+      cfResponse = await fetch(cfEndpoint, {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${apiToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ files: batch }),
+      });
+    } catch (err) {
+      return NextResponse.json(
+        { error: "Failed to reach Cloudflare API", detail: String(err) },
+        { status: 502 }
+      );
+    }
 
-  const cfResult = await cfResponse.json();
+    const cfResult = await cfResponse.json();
 
-  if (!cfResponse.ok || !cfResult.success) {
-    return NextResponse.json(
-      { error: "Cloudflare cache purge failed", cloudflare: cfResult },
-      { status: 502 }
-    );
+    if (!cfResponse.ok || !cfResult.success) {
+      return NextResponse.json(
+        { error: "Cloudflare cache purge failed", cloudflare: cfResult },
+        { status: 502 }
+      );
+    }
+
+    results.push(cfResult.result);
   }
 
   return NextResponse.json({
     purged: true,
-    urls: urlsToPurge ?? DEFAULT_PURGE_URLS,
-    result: cfResult.result,
+    urls: targetUrls,
+    result: results.length === 1 ? results[0] : results,
   });
 }
 
