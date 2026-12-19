@@ -11,6 +11,7 @@
  */
 
 import { createHash, createHmac, timingSafeEqual } from "crypto";
+import { Keypair, Transaction, TransactionBuilder, Networks } from "@stellar/stellar-sdk";
 
 export class OracleKeyError extends Error {}
 
@@ -49,7 +50,14 @@ export function verifyBearerToken(authorizationHeader: string | undefined, expec
 // SEP-10 wallet authentication (#239)
 // ---------------------------------------------------------------------------
 
-export const STELLAR_NETWORK_PASSPHRASE = "Test SDF Network ; September 2015";
+/** Resolves the Stellar network passphrase from the environment, defaulting to Testnet. */
+export function getNetworkPassphrase(env: NodeJS.ProcessEnv = process.env): string {
+  return env.STELLAR_NETWORK_PASSPHRASE && env.STELLAR_NETWORK_PASSPHRASE.length > 0
+    ? env.STELLAR_NETWORK_PASSPHRASE
+    : Networks.TESTNET;
+}
+
+export const STELLAR_NETWORK_PASSPHRASE = getNetworkPassphrase();
 
 /** Default JWT lifetime in seconds (5 minutes). */
 export const JWT_TTL_SECONDS = 300;
@@ -146,19 +154,35 @@ export function verifyRefreshToken(token: string, secret: string, now: number = 
 }
 
 /** Builds the SEP-10 challenge transaction XDR envelope for an account. */
-export function buildChallenge(account: string, serverAccount: string, now: number = Math.floor(Date.now() / 1000)): ChallengeRecord {
+export function buildChallenge(
+  account: string,
+  serverAccount: string,
+  now: number = Math.floor(Date.now() / 1000),
+  networkPassphrase: string = getNetworkPassphrase(),
+): ChallengeRecord {
   if (!account || !account.startsWith("G")) throw new Sep10Error("invalid Stellar account");
+  let serverKeypair: Keypair;
+  try {
+    serverKeypair = Keypair.fromPublicKey(serverAccount);
+  } catch {
+    throw new Sep10Error("invalid server account");
+  }
   const issuedAt = now;
   const expiresAt = now + CHALLENGE_TTL_SECONDS;
-  const challengeXdr = [
-    "SEP10",
-    serverAccount,
-    account,
-    STELLAR_NETWORK_PASSPHRASE,
-    issuedAt,
-    expiresAt,
-  ].join("|");
-  return { account, challengeXdr, networkPassphrase: STELLAR_NETWORK_PASSPHRASE, issuedAt, expiresAt };
+  const transaction = new TransactionBuilder(serverKeypair, {
+    fee: "100",
+    networkPassphrase,
+    timebounds: { minTime: issuedAt, maxTime: expiresAt },
+  })
+    .addOperation({
+      type: "manageData",
+      name: "SEP-10",
+      value: Buffer.from(account, "utf8"),
+      source: account,
+    })
+    .build();
+  const challengeXdr = transaction.toXDR();
+  return { account, challengeXdr, networkPassphrase, issuedAt, expiresAt };
 }
 
 /** Validates a signed challenge and returns the authenticated account. */
@@ -169,9 +193,32 @@ export function verifyChallengeSignature(
 ): string {
   if (now > challenge.expiresAt) throw new Sep10Error("challenge expired");
   if (now < challenge.issuedAt) throw new Sep10Error("challenge not yet valid");
-  if (!signedXdr || !signedXdr.includes(challenge.challengeXdr)) throw new Sep10Error("challenge mismatch");
-  const signature = signedXdr.slice(signedXdr.indexOf(challenge.challengeXdr) + challenge.challengeXdr.length);
-  if (!signature || signature.length === 0) throw new Sep10Error("missing signature");
+  if (!signedXdr) throw new Sep10Error("missing signature");
+  let signed: Transaction;
+  try {
+    signed = new Transaction(signedXdr, challenge.networkPassphrase);
+  } catch {
+    throw new Sep10Error("malformed challenge transaction");
+  }
+  const expected = new Transaction(challenge.challengeXdr, challenge.networkPassphrase);
+  if (signed.toXDR() !== expected.toXDR()) throw new Sep10Error("challenge mismatch");
+  const signatures = signed.signatures;
+  if (!signatures || signatures.length === 0) throw new Sep10Error("missing signature");
+  let accountKeypair: Keypair;
+  try {
+    accountKeypair = Keypair.fromPublicKey(challenge.account);
+  } catch {
+    throw new Sep10Error("invalid Stellar account");
+  }
+  const hash = signed.hash();
+  const verified = signatures.some((sig) => {
+    try {
+      return accountKeypair.verify(hash, sig.signature());
+    } catch {
+      return false;
+    }
+  });
+  if (!verified) throw new Sep10Error("invalid signature");
   return challenge.account;
 }
 

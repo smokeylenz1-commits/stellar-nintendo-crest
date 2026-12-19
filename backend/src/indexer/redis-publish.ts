@@ -97,3 +97,99 @@ export async function invalidateMarketStats(
     return false;
   }
 }
+
+/**
+ * Minimal Redis Pub/Sub surface needed by the SSE live-market bridge (#397).
+ * A single shared subscriber connection multiplexes all market channels.
+ */
+export interface PubSubSubscriber {
+  subscribe(channel: string): Promise<unknown>;
+  unsubscribe(channel: string): Promise<unknown>;
+  on(event: "message", listener: (channel: string, message: string) => void): unknown;
+  removeListener(event: "message", listener: (channel: string, message: string) => void): unknown;
+}
+
+/** Payload forwarded to SSE clients for a market. */
+export interface MarketLivePayload {
+  bets: unknown;
+  pools: unknown;
+  odds: unknown;
+}
+
+export type MarketLiveListener = (payload: MarketLivePayload, eventId: string) => void;
+
+/**
+ * Shared Redis Pub/Sub multiplexer for the SSE endpoint (#397).
+ *
+ * One Redis subscriber connection is shared across every connected SSE client. Each market
+ * channel is subscribed once and unsubscribed as soon as its last listener disconnects, so no
+ * listener or subscription leaks accumulate.
+ */
+export class MarketLiveMultiplexer {
+  private readonly listeners = new Map<number, Set<MarketLiveListener>>();
+  private readonly onMessage = (channel: string, message: string): void => {
+    const marketId = this.marketIdForChannel(channel);
+    if (marketId === null) return;
+    const set = this.listeners.get(marketId);
+    if (!set || set.size === 0) return;
+    let payload: MarketLivePayload;
+    try {
+      payload = JSON.parse(message) as MarketLivePayload;
+    } catch {
+      return;
+    }
+    const eventId = `${marketId}:${Date.now()}`;
+    for (const listener of set) {
+      try {
+        listener(payload, eventId);
+      } catch {
+        // A failing listener must not break delivery to other clients.
+      }
+    }
+  };
+
+  constructor(private readonly subscriber: PubSubSubscriber) {
+    this.subscriber.on("message", this.onMessage);
+  }
+
+  private marketIdForChannel(channel: string): number | null {
+    const prefix = "stellar:ws:market:";
+    if (!channel.startsWith(prefix)) return null;
+    const id = Number(channel.slice(prefix.length));
+    return Number.isFinite(id) ? id : null;
+  }
+
+  /**
+   * Registers a listener for a market, subscribing to its Redis channel on first use.
+   * Returns an unsubscribe function that removes the listener and unsubscribes from Redis
+   * when the last listener for that market leaves.
+   */
+  async subscribe(marketId: number, listener: MarketLiveListener): Promise<() => void> {
+    let set = this.listeners.get(marketId);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(marketId, set);
+      await this.subscriber.subscribe(wsMarketChannelFor(marketId));
+    }
+    set.add(listener);
+
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const current = this.listeners.get(marketId);
+      if (!current) return;
+      current.delete(listener);
+      if (current.size === 0) {
+        this.listeners.delete(marketId);
+        void this.subscriber.unsubscribe(wsMarketChannelFor(marketId)).catch(() => undefined);
+      }
+    };
+  }
+
+  /** Detaches the shared message handler (used on shutdown). */
+  close(): void {
+    this.subscriber.removeListener("message", this.onMessage);
+    this.listeners.clear();
+  }
+}

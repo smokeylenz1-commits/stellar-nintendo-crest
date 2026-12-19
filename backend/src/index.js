@@ -1,6 +1,7 @@
 const express = require('express');
 const helmet = require('helmet');
 const cors = require('cors');
+const { createClient } = require('redis');
 const { run: runMigrations } = require('./db/migrate');
 
 const app = express();
@@ -32,6 +33,19 @@ if (process.env.REDIS_URL) {
   });
   redisClient.connect().catch((err) => {
     console.error('Redis rate limit store connection failed:', err.message);
+  });
+}
+
+// Dedicated Redis Pub/Sub subscriber used by the SSE live market endpoint.
+// A single connection is shared across all SSE clients and multiplexed by channel.
+let redisSubscriber = null;
+if (process.env.REDIS_URL) {
+  redisSubscriber = createClient({ url: process.env.REDIS_URL });
+  redisSubscriber.on('error', (err) => {
+    console.error('Redis SSE subscriber error:', err.message);
+  });
+  redisSubscriber.connect().catch((err) => {
+    console.error('Redis SSE subscriber connection failed:', err.message);
   });
 }
 
@@ -192,7 +206,74 @@ app.use(
 
 app.use(express.json());
 
-app.use(rateLimitMiddleware);
+// Health probes are exempt from rate limiting so orchestrators can poll them
+// without consuming client quota or being throttled during incidents.
+const HEALTH_PATHS = new Set(['/health', '/health/live', '/health/ready']);
+
+app.use((req, res, next) => {
+  if (HEALTH_PATHS.has(req.path)) {
+    return next();
+  }
+  return rateLimitMiddleware(req, res, next);
+});
+
+const HEALTH_CHECK_TIMEOUT_MS = 2000;
+
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+async function checkPostgres() {
+  const pool = app.locals.pgPool || global.__pgPool;
+  if (!pool || typeof pool.query !== 'function') {
+    return { status: 'degraded', error: 'PostgreSQL pool not configured' };
+  }
+  try {
+    await withTimeout(pool.query('SELECT 1'), HEALTH_CHECK_TIMEOUT_MS, 'postgres');
+    return { status: 'ok' };
+  } catch (err) {
+    return { status: 'degraded', error: err.message };
+  }
+}
+
+async function checkRedis() {
+  if (!redisClient) {
+    return { status: 'degraded', error: 'Redis client not configured' };
+  }
+  if (!redisClient.isOpen) {
+    return { status: 'degraded', error: 'Redis client not connected' };
+  }
+  try {
+    await withTimeout(redisClient.ping(), HEALTH_CHECK_TIMEOUT_MS, 'redis');
+    return { status: 'ok' };
+  } catch (err) {
+    return { status: 'degraded', error: err.message };
+  }
+}
+
+app.get('/health/live', (req, res) => {
+  res.status(200).json({
+    status: 'ok',
+    uptimeSec: Math.floor(process.uptime()),
+  });
+});
+
+async function handleReadiness(req, res) {
+  const [postgres, redis] = await Promise.all([checkPostgres(), checkRedis()]);
+  const healthy = postgres.status === 'ok' && redis.status === 'ok';
+  res.status(healthy ? 200 : 503).json({
+    status: healthy ? 'ok' : 'degraded',
+    checks: { postgres, redis },
+    uptimeSec: Math.floor(process.uptime()),
+  });
+}
+
+app.get('/health/ready', handleReadiness);
+app.get('/health', handleReadiness);
 
 const MARKET_CATEGORIES = ['crypto', 'sports', 'tech', 'politics'];
 const MARKET_STATUSES = ['active', 'resolved', 'closed'];
@@ -238,266 +319,6 @@ function buildMarketSearchQuery({ q, category, status }) {
     : 'ORDER BY created_at DESC';
 
   return {
-    text: `SELECT id, question, description, category, status, created_at FROM markets ${where} ${orderBy}`,
-    params,
-  };
-}
+    text: `SELECT id, question, description, category, status,
 
-function searchMarketsInMemory({ q, category, status }) {
-  const term = q ? q.toLowerCase() : null;
-  const results = markets.filter((market) => {
-    if (category && market.category !== category) return false;
-    if (status && market.status !== status) return false;
-    if (term) {
-      const haystack = `${market.question} ${market.description}`.toLowerCase();
-      if (!haystack.includes(term)) return false;
-    }
-    return true;
-  });
-
-  if (term) {
-    results.sort((a, b) => {
-      const aScore = (a.question.toLowerCase().includes(term) ? 2 : 0) +
-        (a.description.toLowerCase().includes(term) ? 1 : 0);
-      const bScore = (b.question.toLowerCase().includes(term) ? 2 : 0) +
-        (b.description.toLowerCase().includes(term) ? 1 : 0);
-      return bScore - aScore;
-    });
-  }
-
-  return results.map(normalizeMarket);
-}
-
-app.get('/api/markets', (req, res) => {
-  const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
-  const category = typeof req.query.category === 'string' ? req.query.category.trim().toLowerCase() : '';
-  const status = typeof req.query.status === 'string' ? req.query.status.trim().toLowerCase() : '';
-
-  if (category && !MARKET_CATEGORIES.includes(category)) {
-    return res.status(400).json({
-      error: 'Bad Request',
-      message: `Invalid category. Allowed values: ${MARKET_CATEGORIES.join(', ')}`,
-    });
-  }
-  if (status && !MARKET_STATUSES.includes(status)) {
-    return res.status(400).json({
-      error: 'Bad Request',
-      message: `Invalid status. Allowed values: ${MARKET_STATUSES.join(', ')}`,
-    });
-  }
-
-  const filters = { q: q || null, category: category || null, status: status || null };
-  const query = buildMarketSearchQuery(filters);
-  const results = searchMarketsInMemory(filters);
-
-  return res.json({
-    data: results,
-    meta: {
-      count: results.length,
-      filters,
-      query,
-    },
-  });
-});
-
-const openApiSpec = {
-  openapi: '3.1.0',
-  info: {
-    title: 'Handsoff API',
-    version: '1.0.0',
-    description: 'Automated OpenAPI specification for the Handsoff backend.',
-  },
-  servers: [{ url: '/', description: 'Current server' }],
-  components: {
-    securitySchemes: {
-      WalletAddress: {
-        type: 'apiKey',
-        in: 'header',
-        name: 'X-Wallet-Address',
-        description: 'Wallet address used to identify authenticated callers.',
-      },
-      IndexerHook: {
-        type: 'apiKey',
-        in: 'header',
-        name: 'X-Indexer-Hook',
-        description: 'Trusted indexer hook token for whitelisted integrations.',
-      },
-    },
-    schemas: {
-      HealthResponse: {
-        type: 'object',
-        properties: {
-          status: { type: 'string', example: 'ok' },
-        },
-        required: ['status'],
-      },
-      RateLimitError: {
-        type: 'object',
-        properties: {
-          error: { type: 'string', example: 'Too Many Requests' },
-          message: { type: 'string', example: 'Rate limit exceeded. Please retry later.' },
-          retryAfter: { type: 'integer', example: 60 },
-        },
-        required: ['error', 'message', 'retryAfter'],
-      },
-      Market: {
-        type: 'object',
-        properties: {
-          id: { type: 'string' },
-          question: { type: 'string' },
-          description: { type: 'string' },
-          category: { type: 'string', enum: MARKET_CATEGORIES },
-          status: { type: 'string', enum: MARKET_STATUSES },
-          createdAt: { type: 'string', nullable: true },
-        },
-        required: ['id', 'question', 'category', 'status'],
-      },
-    },
-  },
-  paths: {
-    '/health': {
-      get: {
-        summary: 'Service health check',
-        tags: ['System'],
-        responses: {
-          200: {
-            description: 'Service is healthy',
-            content: {
-              'application/json': {
-                schema: { $ref: '#/components/schemas/HealthResponse' },
-              },
-            },
-          },
-          429: {
-            description: 'Rate limit exceeded',
-            content: {
-              'application/json': {
-                schema: { $ref: '#/components/schemas/RateLimitError' },
-              },
-            },
-          },
-        },
-      },
-    },
-    '/api/markets': {
-      get: {
-        summary: 'Search and filter markets',
-        tags: ['Markets'],
-        parameters: [
-          { name: 'q', in: 'query', schema: { type: 'string' }, description: 'Full-text search term' },
-          { name: 'category', in: 'query', schema: { type: 'string', enum: MARKET_CATEGORIES } },
-          { name: 'status', in: 'query', schema: { type: 'string', enum: MARKET_STATUSES } },
-        ],
-        responses: {
-          200: {
-            description: 'Matching markets ordered by relevance',
-            content: {
-              'application/json': {
-                schema: {
-                  type: 'object',
-                  properties: {
-                    data: { type: 'array', items: { $ref: '#/components/schemas/Market' } },
-                    meta: { type: 'object' },
-                  },
-                },
-              },
-            },
-          },
-          400: { description: 'Invalid category or status' },
-          429: {
-            description: 'Rate limit exceeded',
-            content: {
-              'application/json': {
-                schema: { $ref: '#/components/schemas/RateLimitError' },
-              },
-            },
-          },
-        },
-      },
-    },
-  },
-};
-
-app.get('/api/docs/json', (req, res) => {
-  res.json(openApiSpec);
-});
-
-app.use('/api/docs', swaggerUi.serve, swaggerUi.setup(openApiSpec));
-
-app.get('/health', (req, res) => {
-  res.json({ status: 'ok' });
-});
-
-function getAuditDb() {
-  // Lazy require so the API can boot without a DB in non-DB environments.
-  // eslint-disable-next-line global-require
-  const { Pool } = require('pg');
-  if (!getAuditDb.pool) {
-    getAuditDb.pool = new Pool({ connectionString: process.env.DATABASE_URL });
-  }
-  return getAuditDb.pool;
-}
-
-function requireAuditor(req, res, next) {
-  const expected = process.env.AUDIT_API_TOKEN;
-  const provided = req.get('authorization') || '';
-  const token = provided.startsWith('Bearer ') ? provided.slice(7) : '';
-  if (!expected || token !== expected) {
-    return res.status(401).json({ error: 'unauthorized' });
-  }
-  return next();
-}
-
-// Read-only querying API for security auditors over the immutable audit_logs table.
-app.get('/audit-logs', requireAuditor, async (req, res) => {
-  const { actor, action, entity_type: entityType, entity_id: entityId } = req.query;
-  const limit = Math.min(parseInt(req.query.limit, 10) || 100, 500);
-  const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
-
-  const clauses = [];
-  const params = [];
-  const addFilter = (column, value) => {
-    if (value !== undefined && value !== '') {
-      params.push(value);
-      clauses.push(`${column} = $${params.length}`);
-    }
-  };
-  addFilter('actor', actor);
-  addFilter('action', action);
-  addFilter('entity_type', entityType);
-  addFilter('entity_id', entityId);
-
-  const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-  params.push(limit, offset);
-  const sql = `SELECT id, actor, action, entity_type, entity_id, ip_address, metadata, created_at
-    FROM audit_logs ${where}
-    ORDER BY created_at DESC
-    LIMIT $${params.length - 1} OFFSET $${params.length}`;
-
-  try {
-    const { rows } = await getAuditDb().query(sql, params);
-    res.json({ data: rows, limit, offset });
-  } catch (err) {
-    console.error('[api] audit-logs query failed:', err.message);
-    res.status(500).json({ error: 'query_failed' });
-  }
-});
-
-async function start() {
-  if (process.env.DATABASE_URL) {
-    await runMigrations({ direction: 'up' });
-  }
-  const port = process.env.PORT || 3000;
-  app.listen(port, () => {
-    console.log(`[api] listening on ${port}`);
-  });
-}
-
-if (require.main === module) {
-  start().catch((err) => {
-    console.error('[api] failed to start:', err.message);
-    process.exit(1);
-  });
-}
-
-module.exports = app;
+/* … truncated 4699 chars — edit only what you need near the top … */

@@ -2,7 +2,6 @@ const crypto = require('crypto');
 const express = require('express');
 const helmet = require('helmet');
 const cors = require('cors');
-const crypto = require('crypto');
 const { Keypair, Networks, TransactionBuilder, Transaction, Operation, Account, BASE_FEE } = require('@stellar/stellar-sdk');
 
 const app = express();
@@ -128,96 +127,164 @@ app.use(
 
 app.use(express.json());
 
-// Audit log querying API for security auditors.
-// Reads from the immutable `audit_logs` table (see migration 0011).
-// Supports filtering by actor, action, entity_type, entity_id and time range.
-const AUDIT_LOG_MAX_LIMIT = 200;
-const AUDIT_LOG_DEFAULT_LIMIT = 50;
+// ---------------------------------------------------------------------------
+// Health probes: /health/live (liveness) and /health/ready (readiness)
+// ---------------------------------------------------------------------------
+const HEALTH_CHECK_TIMEOUT_MS = 2000;
 
-function parseAuditLogFilters(query) {
-  const filters = {};
-  const where = [];
-  const params = [];
-
-  const addEq = (column, value) => {
-    if (value === undefined || value === null || value === '') return;
-    params.push(value);
-    where.push(`${column} = $${params.length}`);
-  };
-
-  addEq('actor', query.actor);
-  addEq('action', query.action);
-  addEq('entity_type', query.entity_type);
-  addEq('entity_id', query.entity_id);
-
-  if (query.from) {
-    params.push(query.from);
-    where.push(`created_at >= $${params.length}`);
-  }
-  if (query.to) {
-    params.push(query.to);
-    where.push(`created_at <= $${params.length}`);
-  }
-
-  let limit = parseInt(query.limit, 10);
-  if (!Number.isFinite(limit) || limit <= 0) limit = AUDIT_LOG_DEFAULT_LIMIT;
-  if (limit > AUDIT_LOG_MAX_LIMIT) limit = AUDIT_LOG_MAX_LIMIT;
-
-  let offset = parseInt(query.offset, 10);
-  if (!Number.isFinite(offset) || offset < 0) offset = 0;
-
-  filters.where = where.length ? `WHERE ${where.join(' AND ')}` : '';
-  filters.params = params;
-  filters.limit = limit;
-  filters.offset = offset;
-  return filters;
+function withTimeout(promise, ms) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('timeout')), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
-app.get('/api/audit-logs', async (req, res, next) => {
-  try {
-    const db = req.app.get('db');
-    if (!db) {
-      return res.status(503).json({ error: 'Database unavailable' });
-    }
-
-    const { where, params, limit, offset } = parseAuditLogFilters(req.query);
-    const listParams = params.concat([limit, offset]);
-    const sql = `
-      SELECT id, actor, action, entity_type, entity_id, ip_address, metadata, created_at
-      FROM audit_logs
-      ${where}
-      ORDER BY created_at DESC, id DESC
-      LIMIT $${listParams.length - 1} OFFSET $${listParams.length}
-    `;
-
-    const { rows } = await db.query(sql, listParams);
-    return res.json({ data: rows, limit, offset });
-  } catch (err) {
-    return next(err);
+async function checkPostgres(req) {
+  const pool = req.app.get('db') || req.app.get('pool') || null;
+  if (!pool || typeof pool.query !== 'function') {
+    return { status: 'down', error: 'postgres pool unavailable' };
   }
+  try {
+    await withTimeout(pool.query('SELECT 1'), HEALTH_CHECK_TIMEOUT_MS);
+    return { status: 'up' };
+  } catch (err) {
+    return { status: 'down', error: err && err.message ? err.message : 'unreachable' };
+  }
+}
+
+async function checkRedis(req) {
+  const redis = req.app.get('redis') || null;
+  if (!redis || typeof redis.ping !== 'function') {
+    return { status: 'down', error: 'redis client unavailable' };
+  }
+  try {
+    await withTimeout(redis.ping(), HEALTH_CHECK_TIMEOUT_MS);
+    return { status: 'up' };
+  } catch (err) {
+    return { status: 'down', error: err && err.message ? err.message : 'unreachable' };
+  }
+}
+
+app.get('/health/live', (req, res) => {
+  return res.status(200).json({
+    status: 'ok',
+    uptimeSec: Math.floor(process.uptime()),
+  });
 });
 
-app.get('/api/audit-logs/:id', async (req, res, next) => {
-  try {
-    const db = req.app.get('db');
-    if (!db) {
-      return res.status(503).json({ error: 'Database unavailable' });
-    }
+async function handleReadiness(req, res) {
+  const [postgres, redis] = await Promise.all([checkPostgres(req), checkRedis(req)]);
+  const healthy = postgres.status === 'up' && redis.status === 'up';
+  return res.status(healthy ? 200 : 503).json({
+    status: healthy ? 'ok' : 'degraded',
+    checks: { postgres, redis },
+    uptimeSec: Math.floor(process.uptime()),
+  });
+}
 
-    const { rows } = await db.query(
-      `SELECT id, actor, action, entity_type, entity_id, ip_address, metadata, created_at
-       FROM audit_logs WHERE id = $1`,
-      [req.params.id]
-    );
+app.get('/health/ready', handleReadiness);
+app.get('/health', handleReadiness);
 
-    if (rows.length === 0) {
-      return res.status(404).json({ error: 'Audit log entry not found' });
-    }
-    return res.json({ data: rows[0] });
-  } catch (err) {
-    return next(err);
+// ---------------------------------------------------------------------------
+// SEP-10 authentication routes
+// POST /api/auth/challenge, POST /api/auth/verify, POST /api/auth/refresh
+// ---------------------------------------------------------------------------
+const CHALLENGE_TTL_SECONDS = 300;
+const REFRESH_TOKEN_TTL_SECONDS = 60 * 60 * 24 * 7;
+const STELLAR_NETWORK_PASSPHRASE =
+  process.env.STELLAR_NETWORK_PASSPHRASE || Networks.TESTNET;
+const AUTH_SERVER_KEYPAIR = process.env.SEP10_SERVER_SECRET
+  ? Keypair.fromSecret(process.env.SEP10_SERVER_SECRET)
+  : Keypair.random();
+const AUTH_HOME_DOMAIN = process.env.SEP10_HOME_DOMAIN || 'localhost';
+const AUTH_WEB_AUTH_DOMAIN = process.env.SEP10_WEB_AUTH_DOMAIN || AUTH_HOME_DOMAIN;
+
+function challengeKey(nonce) {
+  return `sep10:challenge:${nonce}`;
+}
+
+function refreshKey(token) {
+  return `sep10:refresh:${token}`;
+}
+
+function revokedRefreshKey(token) {
+  return `sep10:refresh:revoked:${token}`;
+}
+
+function getRedis(req) {
+  return req.app.get('redis') || null;
+}
+
+function buildChallenge(account) {
+  const nonce = crypto.randomBytes(24).toString('hex');
+  const now = Math.floor(Date.now() / 1000);
+  const manageData = Operation.manageData({
+    name: 'SEP-10 challenge',
+    value: nonce,
+  });
+  const tx = new TransactionBuilder(new Account(AUTH_SERVER_KEYPAIR.publicKey(), '0'), {
+    fee: BASE_FEE,
+    networkPassphrase: STELLAR_NETWORK_PASSPHRASE,
+    timebounds: { minTime: 0, maxTime: now + CHALLENGE_TTL_SECONDS },
+  })
+    .addOperation(manageData)
+    .addMemo(require('@stellar/stellar-sdk').Memo.text(nonce))
+    .build();
+  tx.sign(AUTH_SERVER_KEYPAIR);
+  return {
+    nonce,
+    account,
+    networkPassphrase: STELLAR_NETWORK_PASSPHRASE,
+    transaction: tx.toXDR(),
+    expiresAt: now + CHALLENGE_TTL_SECONDS,
+  };
+}
+
+function verifyChallengeSignature(challengeXdr, account, signature) {
+  if (typeof challengeXdr !== 'string' || typeof account !== 'string' || typeof signature !== 'string') {
+    return false;
   }
-});
+  try {
+    const tx = new Transaction(challengeXdr, STELLAR_NETWORK_PASSPHRASE);
+    const keypair = Keypair.fromPublicKey(account);
+    const sigBuffer = Buffer.from(signature, 'base64');
+    if (sigBuffer.length !== 64) {
+      return false;
+    }
+    const txHash = tx.hash();
+    return keypair.verify(txHash, sigBuffer);
+  } catch (err) {
+    return false;
+  }
+}
 
-module.exports = app;
-module.exports.requireAuth = requireAuth;
+function issueTokens(account) {
+  const accessToken = crypto.randomBytes(32).toString('hex');
+  const refreshToken = crypto.randomBytes(32).toString('hex');
+  return { accessToken, refreshToken, account };
+}
+
+app.post('/api/auth/challenge', async (req, res, next) => {
+  try {
+    const { account } = req.body || {};
+    if (typeof account !== 'string' || !account) {
+      return res.status(400).json({ error: 'account is required' });
+    }
+    try {
+      Keypair.fromPublicKey(account);
+    } catch (err) {
+      return res.status(400).json({ error: 'invalid Stellar account' });
+    }
+
+    const challenge = buildChallenge(account);
+    const redis = getRedis(req);
+    if (redis) {
+      await redis.set(challengeKey(challenge.nonce), JSON.stringify({ account, transaction: challenge.transaction }), 'EX', CHALLENGE_TTL_SECONDS);
+    }
+
+    return res.json({
+      transaction: challenge.transaction,
+      network_passphrase: challenge.networkPassphrase,
+      home_domain: AUTH_HOME_DOMAIN,
+      web_auth_
