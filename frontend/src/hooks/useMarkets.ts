@@ -93,21 +93,30 @@ export function useMarkets(
   const [loading, setLoading] = useState(!cachedMarkets.current);
   const [error, setError] = useState<string | null>(null);
   const mountedRef = useRef(true);
+  // Monotonic request id: only the latest in-flight fetch may commit state,
+  // so superseded responses resolving out of order are discarded.
+  const requestIdRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
 
   const fetchMarkets = useCallback(async (silent = false) => {
     if (!silent && allMarkets.length === 0) setLoading(true);
     setError(null);
+    // Cancel any previous in-flight request and claim a new request id.
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const requestId = ++requestIdRef.current;
     try {
       const markets = await getMarkets();
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || requestId !== requestIdRef.current) return;
       setAllMarkets(markets);
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || requestId !== requestIdRef.current) return;
       setError(
         err instanceof Error ? err.message : "Failed to load markets"
       );
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && requestId === requestIdRef.current) {
         setLoading(false);
       }
     }
@@ -120,6 +129,7 @@ export function useMarkets(
     fetchMarkets(cachedMarkets.current !== null && cachedMarkets.current.length > 0);
     return () => {
       mountedRef.current = false;
+      abortRef.current?.abort();
     };
   }, [fetchMarkets]); // eslint-disable-line react-hooks/exhaustive-deps
 

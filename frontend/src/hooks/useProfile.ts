@@ -37,13 +37,19 @@ export function useProfile(publicKey?: string): UseProfileResult {
   const [error, setError] = useState<string | null>(null);
   const mountedRef = useRef(true);
   const initialLoadDone = useRef(false);
+  // Monotonic request id: any response whose id is not the latest is stale
+  // (e.g. rapid wallet switches resolving out of order) and is discarded.
+  const requestIdRef = useRef(0);
 
   const fetchData = useCallback(async (silent = false) => {
     if (!publicKey) {
+      requestIdRef.current += 1;
       setData(null);
       setLoading(false);
       return;
     }
+
+    const requestId = ++requestIdRef.current;
 
     // Only show loading skeleton if we have no data yet (first load)
     if (!silent && !initialLoadDone.current) setLoading(true);
@@ -68,7 +74,7 @@ export function useProfile(publicKey?: string): UseProfileResult {
         isRegistered(publicKey),
       ]);
 
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || requestId !== requestIdRef.current) return;
 
       const referral: ReferralInfo = {
         referrer,
@@ -80,12 +86,12 @@ export function useProfile(publicKey?: string): UseProfileResult {
 
       setData({ stats, referral, tokenBalance });
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || requestId !== requestIdRef.current) return;
       setError(
         err instanceof Error ? err.message : "Failed to load profile"
       );
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && requestId === requestIdRef.current) {
         setLoading(false);
         initialLoadDone.current = true;
       }
@@ -98,6 +104,8 @@ export function useProfile(publicKey?: string): UseProfileResult {
     fetchData();
     return () => {
       mountedRef.current = false;
+      // Invalidate any in-flight request so its late resolution is ignored.
+      requestIdRef.current += 1;
     };
   }, [fetchData]);
 

@@ -108,6 +108,7 @@ export default function HomePage() {
 
       {/* ━━━ Section 2: Feature Cards ━━━ */}
       <section className="max-w-5xl mx-auto px-4 pb-20">
+        <h2 className="sr-only">Platform Features</h2>
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-5">
           {FEATURES.map((f) => (
             <div
@@ -188,92 +189,6 @@ export default function HomePage() {
       </section>
 
       {/* ━━━ Section 6: Additional Features Grid ━━━ */}
-      <section className="max-w-5xl mx-auto px-4 pb-20">
-        <h2 className="font-heading text-3xl font-bold text-center mb-3">
-          Built for Predictors
-        </h2>
-        <p className="text-slate-400 text-center mb-10 max-w-lg mx-auto">
-          Everything you need to predict, earn, and share
-        </p>
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
-          {EXTRA_FEATURES.map((f) => (
-            <div key={f.title} className="card group hover:border-primary-500/20 transition-colors">
-              <div className="w-10 h-10 rounded-lg bg-surface-hover flex items-center justify-center mb-3 group-hover:bg-primary-500/10 transition-colors">
-                <f.icon className="w-5 h-5 text-slate-400 group-hover:text-primary-400 transition-colors" />
-              </div>
-              <h3 className="font-heading font-semibold mb-1">{f.title}</h3>
-              <p className="text-sm text-slate-500">{f.desc}</p>
-            </div>
-          ))}
-        </div>
-      </section>
+      <section className="
 
-      {/* ━━━ Section 7: Roadmap ━━━ */}
-      <section className="max-w-3xl mx-auto px-4 pb-20">
-        <h2 className="font-heading text-3xl font-bold text-center mb-10">
-          Roadmap
-        </h2>
-        <div className="relative">
-          {/* Timeline line */}
-          <div className="absolute left-[19px] top-2 bottom-2 w-px bg-surface-border" />
-          <div className="space-y-8">
-            {ROADMAP.map((r, i) => (
-              <div key={r.date} className="relative flex gap-5">
-                <div className="relative z-10">
-                  <div
-                    className={`w-10 h-10 rounded-full flex items-center justify-center text-xs font-bold ${
-                      r.status === "done"
-                        ? "bg-accent-green/15 border border-accent-green/40 text-accent-green"
-                        : r.status === "current"
-                        ? "bg-primary-600 text-white ring-4 ring-primary-500/20"
-                        : "bg-surface-card border border-surface-border text-slate-500"
-                    }`}
-                  >
-                    {r.status === "done" ? <FiCheck className="w-4 h-4" /> : i + 1}
-                  </div>
-                </div>
-                <div className="pt-1.5">
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs text-primary-400 font-medium">{r.date}</span>
-                    {r.status === "current" && (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-primary-500/10 text-[10px] font-semibold uppercase tracking-wide text-primary-400">
-                        <span className="w-1.5 h-1.5 rounded-full bg-accent-green animate-pulse" />
-                        In Progress
-                      </span>
-                    )}
-                    {r.status === "done" && (
-                      <span className="px-2 py-0.5 rounded-full bg-accent-green/10 text-[10px] font-semibold uppercase tracking-wide text-accent-green">
-                        Shipped
-                      </span>
-                    )}
-                  </div>
-                  <h3 className="font-heading font-semibold text-lg">{r.title}</h3>
-                  <p className="text-sm text-slate-400 mt-0.5">{r.desc}</p>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      </section>
-
-      {/* ━━━ Section 8: CTA Footer ━━━ */}
-      <section className="relative overflow-hidden">
-        <div className="absolute inset-0 bg-gradient-to-t from-primary-600/10 to-transparent pointer-events-none" />
-        <div className="relative max-w-3xl mx-auto px-4 py-20 text-center">
-          <h2 className="font-heading text-3xl sm:text-4xl font-bold mb-4">
-            Start Predicting Today
-          </h2>
-          <p className="text-slate-400 mb-8 max-w-md mx-auto">
-            No signup required. Just connect and bet.
-          </p>
-          <Link
-            href="/markets"
-            className="btn-primary text-base px-8 py-3 inline-flex items-center gap-2"
-          >
-            Explore Markets <FiArrowRight className="w-4 h-4" />
-          </Link>
-        </div>
-      </section>
-    </div>
-  );
-}
+/* … truncated 4236 chars — edit only what you need near the top … */

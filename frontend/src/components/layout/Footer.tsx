@@ -34,7 +34,7 @@ export default function Footer() {
         <div className="grid grid-cols-2 md:grid-cols-4 gap-8 mb-10">
           {/* Product */}
           <div>
-            <h4 className="text-sm font-semibold text-slate-200 mb-4">Product</h4>
+            <h2 className="text-sm font-semibold text-slate-200 mb-4">Product</h2>
             <ul className="space-y-3">
               {PRODUCT_LINKS.map((l) => (
                 <li key={l.href}>
@@ -51,7 +51,7 @@ export default function Footer() {
 
           {/* Resources */}
           <div>
-            <h4 className="text-sm font-semibold text-slate-200 mb-4">Resources</h4>
+            <h2 className="text-sm font-semibold text-slate-200 mb-4">Resources</h2>
             <ul className="space-y-3">
               {RESOURCE_LINKS.map((l) => (
                 <li key={l.label}>
@@ -70,7 +70,7 @@ export default function Footer() {
 
           {/* Legal */}
           <div>
-            <h4 className="text-sm font-semibold text-slate-200 mb-4">Legal</h4>
+            <h2 className="text-sm font-semibold text-slate-200 mb-4">Legal</h2>
             <ul className="space-y-3">
               {LEGAL_LINKS.map((l) => (
                 <li key={l.label}>
@@ -87,7 +87,7 @@ export default function Footer() {
 
           {/* Social */}
           <div>
-            <h4 className="text-sm font-semibold text-slate-200 mb-4">Social</h4>
+            <h2 className="text-sm font-semibold text-slate-200 mb-4">Social</h2>
             <ul className="space-y-3">
               {SOCIAL_LINKS.map((l) => (
                 <li key={l.label}>

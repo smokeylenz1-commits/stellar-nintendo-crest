@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useCallback } from "react";
+import React, { useState, useCallback, useId } from "react";
 import { useWallet } from "@/hooks/useWallet";
 import { useToast } from "@/hooks/useToast";
 import { createMarket } from "@/services/market";
@@ -32,6 +32,14 @@ export default function CreateMarketForm() {
   const [stage, setStage] = useState<TxStage>("idle");
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState(false);
+
+  const questionId = useId();
+  const questionHelpId = useId();
+  const categoryLabelId = useId();
+  const imageUrlId = useId();
+  const durationLabelId = useId();
+  const customDurationId = useId();
+  const errorId = useId();
 
   const effectiveDuration = useCustom
     ? parseInt(customDuration, 10) * 3600
@@ -79,6 +87,7 @@ export default function CreateMarketForm() {
   }, [publicKey, question, imageUrl, category, effectiveDuration, signTransaction]);
 
   const isSubmitting = stage !== "idle" && stage !== "confirmed" && stage !== "failed";
+  const durationInvalid = useCustom && (!effectiveDuration || effectiveDuration <= 0);
 
   return (
     <div className="card">
@@ -90,11 +99,16 @@ export default function CreateMarketForm() {
       <div className="space-y-5">
         {/* Question */}
         <div>
-          <label className="flex items-center gap-2 text-sm text-slate-400 mb-1.5">
+          <label
+            htmlFor={questionId}
+            className="flex items-center gap-2 text-sm text-slate-400 mb-1.5"
+          >
             <FiHelpCircle className="w-3.5 h-3.5" />
             Question
           </label>
           <textarea
+            id={questionId}
+            aria-describedby={questionHelpId}
             placeholder="Will Bitcoin reach $100K by end of 2025?"
             value={question}
             onChange={(e) => setQuestion(e.target.value)}
@@ -102,21 +116,34 @@ export default function CreateMarketForm() {
             maxLength={200}
             className="w-full px-4 py-3 rounded-xl bg-surface-hover border border-surface-border text-white text-sm resize-none focus:outline-none focus:ring-2 focus:ring-primary-500/50"
           />
-          <span className="text-xs text-slate-600 mt-1 block text-right">
+          <span
+            id={questionHelpId}
+            className="text-xs text-slate-600 mt-1 block text-right"
+          >
             {question.length}/200
           </span>
         </div>
 
         {/* Category */}
         <div>
-          <label className="flex items-center gap-2 text-sm text-slate-400 mb-1.5">
+          <span
+            id={categoryLabelId}
+            className="flex items-center gap-2 text-sm text-slate-400 mb-1.5"
+          >
             <FiTag className="w-3.5 h-3.5" />
             Category
-          </label>
-          <div className="flex flex-wrap gap-2">
+          </span>
+          <div
+            role="radiogroup"
+            aria-labelledby={categoryLabelId}
+            className="flex flex-wrap gap-2"
+          >
             {MARKET_CATEGORIES.map((cat) => (
               <button
                 key={cat}
+                type="button"
+                role="radio"
+                aria-checked={category === cat}
                 onClick={() => setCategory(cat)}
                 className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
                   category === cat
@@ -132,11 +159,15 @@ export default function CreateMarketForm() {
 
         {/* Image URL */}
         <div>
-          <label className="flex items-center gap-2 text-sm text-slate-400 mb-1.5">
+          <label
+            htmlFor={imageUrlId}
+            className="flex items-center gap-2 text-sm text-slate-400 mb-1.5"
+          >
             <FiImage className="w-3.5 h-3.5" />
             Image URL <span className="text-slate-600">(optional)</span>
           </label>
           <input
+            id={imageUrlId}
             type="url"
             placeholder="https://example.com/market-image.png"
             value={imageUrl}
@@ -147,15 +178,25 @@ export default function CreateMarketForm() {
 
         {/* Duration */}
         <div>
-          <label className="flex items-center gap-2 text-sm text-slate-400 mb-2">
+          <span
+            id={durationLabelId}
+            className="flex items-center gap-2 text-sm text-slate-400 mb-2"
+          >
             <FiClock className="w-3.5 h-3.5" />
             Duration
-          </label>
+          </span>
 
-          <div className="flex flex-wrap gap-2 mb-3">
+          <div
+            role="radiogroup"
+            aria-labelledby={durationLabelId}
+            className="flex flex-wrap gap-2 mb-3"
+          >
             {DURATION_PRESETS.map((preset) => (
               <button
                 key={preset.seconds}
+                type="button"
+                role="radio"
+                aria-checked={!useCustom && durationSecs === preset.seconds}
                 onClick={() => {
                   setUseCustom(false);
                   setDurationSecs(preset.seconds);
@@ -170,6 +211,9 @@ export default function CreateMarketForm() {
               </button>
             ))}
             <button
+              type="button"
+              role="radio"
+              aria-checked={useCustom}
               onClick={() => setUseCustom(true)}
               className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
                 useCustom
@@ -183,8 +227,14 @@ export default function CreateMarketForm() {
 
           {useCustom && (
             <div className="flex items-center gap-2">
+              <label htmlFor={customDurationId} className="sr-only">
+                Custom duration in hours
+              </label>
               <input
+                id={customDurationId}
                 type="number"
+                aria-invalid={durationInvalid}
+                aria-describedby={error ? errorId : undefined}
                 placeholder="24"
                 value={customDuration}
                 onChange={(e) => setCustomDuration(e.target.value)}
@@ -197,12 +247,19 @@ export default function CreateMarketForm() {
         </div>
 
         {stage !== "idle" && <TxProgress step={stage} />}
-        {error && <p className="text-sm text-accent-red">{error}</p>}
+        {error && (
+          <p id={errorId} role="alert" className="text-sm text-accent-red">
+            {error}
+          </p>
+        )}
         {success && stage === "confirmed" && (
-          <p className="text-sm text-accent-green">Market created successfully!</p>
+          <p role="status" className="text-sm text-accent-green">
+            Market created successfully!
+          </p>
         )}
 
         <button
+          type="button"
           onClick={handleSubmit}
           disabled={isSubmitting || !question.trim() || !publicKey}
           className="btn-primary w-full flex items-center justify-center gap-2 disabled:opacity-50"

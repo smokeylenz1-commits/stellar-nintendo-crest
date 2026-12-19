@@ -92,9 +92,17 @@ export default function RootLayout({
         // Forward nonce to Providers so any <Script> tags they render can use it.
         {...(nonce ? { "data-nonce": nonce } : {})}
       >
+        <a
+          href="#main-content"
+          className="sr-only focus:not-sr-only focus:fixed focus:top-4 focus:left-4 focus:z-[100] focus:rounded-md focus:bg-white focus:px-4 focus:py-2 focus:text-sm focus:font-semibold focus:text-slate-900 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-white"
+        >
+          Skip to main content
+        </a>
         <Providers nonce={nonce}>
           <Navbar />
-          <main className="flex-1">{children}</main>
+          <main id="main-content" tabIndex={-1} className="flex-1">
+            {children}
+          </main>
           <Footer />
         </Providers>
       </body>
