@@ -149,6 +149,173 @@ async function rateLimitMiddleware(req, res, next) {
   }
 }
 
+// --- Prometheus metrics registry (issue #405) ---
+// Aggregates pg-pool gauges (db/pool-telemetry.ts), HTTP request metrics, and
+// indexer metrics (indexer/metrics.ts) into Prometheus text exposition format.
+const METRICS_AUTH_TOKEN = process.env.METRICS_AUTH_TOKEN || '';
+const METRICS_ALLOWED_CIDRS = (process.env.METRICS_ALLOWED_CIDRS || '127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16')
+  .split(',')
+  .map((cidr) => cidr.trim())
+  .filter(Boolean);
+
+const HTTP_DURATION_BUCKETS = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10];
+
+const httpMetrics = {
+  requests: new Map(), // key: `${method}|${route}|${status}` -> count
+  durations: new Map(), // key: `${method}|${route}` -> { buckets: number[], sum, count }
+};
+
+function normalizeRoute(req) {
+  if (req.route && req.route.path) {
+    return `${req.baseUrl || ''}${req.route.path}`;
+  }
+  return req.path || 'unknown';
+}
+
+function recordHttpRequest(req, res, durationSeconds) {
+  const method = req.method;
+  const route = normalizeRoute(req);
+  const status = String(res.statusCode);
+  const reqKey = `${method}|${route}|${status}`;
+  httpMetrics.requests.set(reqKey, (httpMetrics.requests.get(reqKey) || 0) + 1);
+
+  const durKey = `${method}|${route}`;
+  let entry = httpMetrics.durations.get(durKey);
+  if (!entry) {
+    entry = { buckets: new Array(HTTP_DURATION_BUCKETS.length).fill(0), sum: 0, count: 0 };
+    httpMetrics.durations.set(durKey, entry);
+  }
+  entry.sum += durationSeconds;
+  entry.count += 1;
+  for (let i = 0; i < HTTP_DURATION_BUCKETS.length; i += 1) {
+    if (durationSeconds <= HTTP_DURATION_BUCKETS[i]) {
+      entry.buckets[i] += 1;
+    }
+  }
+}
+
+function escapeLabelValue(value) {
+  return String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
+}
+
+function renderHttpMetrics() {
+  const lines = [];
+  lines.push('# HELP http_requests_total Total number of HTTP requests.');
+  lines.push('# TYPE http_requests_total counter');
+  for (const [key, count] of httpMetrics.requests.entries()) {
+    const [method, route, status] = key.split('|');
+    lines.push(
+      `http_requests_total{method="${escapeLabelValue(method)}",route="${escapeLabelValue(route)}",status="${escapeLabelValue(status)}"} ${count}`
+    );
+  }
+
+  lines.push('# HELP http_request_duration_seconds HTTP request latency in seconds.');
+  lines.push('# TYPE http_request_duration_seconds histogram');
+  for (const [key, entry] of httpMetrics.durations.entries()) {
+    const [method, route] = key.split('|');
+    const labels = `method="${escapeLabelValue(method)}",route="${escapeLabelValue(route)}"`;
+    for (let i = 0; i < HTTP_DURATION_BUCKETS.length; i += 1) {
+      lines.push(
+        `http_request_duration_seconds_bucket{${labels},le="${HTTP_DURATION_BUCKETS[i]}"} ${entry.buckets[i]}`
+      );
+    }
+    lines.push(`http_request_duration_seconds_bucket{${labels},le="+Inf"} ${entry.count}`);
+    lines.push(`http_request_duration_seconds_sum{${labels}} ${entry.sum}`);
+    lines.push(`http_request_duration_seconds_count{${labels}} ${entry.count}`);
+  }
+  return lines.join('\n');
+}
+
+function renderPoolMetrics() {
+  // pg-pool gauges are updated by db/pool-telemetry.ts via instrumentPool().
+  const gauges = [
+    ['pg_pool_active_connections', 'Number of active PostgreSQL pool connections.', 'pgPoolActiveConnections'],
+    ['pg_pool_idle_connections', 'Number of idle PostgreSQL pool connections.', 'pgPoolIdleConnections'],
+    ['pg_pool_waiting_queries', 'Number of queries waiting for a PostgreSQL connection.', 'pgPoolWaitingQueries'],
+  ];
+  const lines = [];
+  for (const [name, help, key] of gauges) {
+    const value = Number(globalThis[key] ?? 0);
+    lines.push(`# HELP ${name} ${help}`);
+    lines.push(`# TYPE ${name} gauge`);
+    lines.push(`${name} ${Number.isFinite(value) ? value : 0}`);
+  }
+  return lines.join('\n');
+}
+
+function renderIndexerMetrics() {
+  // Indexer metrics are registered on the shared registry in indexer/metrics.ts.
+  try {
+    const indexerMetrics = require('./indexer/metrics');
+    if (indexerMetrics && typeof indexerMetrics.render === 'function') {
+      return indexerMetrics.render();
+    }
+    if (indexerMetrics && typeof indexerMetrics.getMetrics === 'function') {
+      return indexerMetrics.getMetrics();
+    }
+  } catch (err) {
+    // Indexer metrics module is optional; ignore if unavailable.
+  }
+  return '';
+}
+
+function renderPrometheusMetrics() {
+  const sections = [renderHttpMetrics(), renderPoolMetrics(), renderIndexerMetrics()].filter(Boolean);
+  return `${sections.join('\n')}\n`;
+}
+
+function ipToLong(ip) {
+  const parts = ip.split('.').map((p) => Number(p));
+  if (parts.length !== 4 || parts.some((p) => Number.isNaN(p) || p < 0 || p > 255)) {
+    return null;
+  }
+  return ((parts[0] << 24) >>> 0) + (parts[1] << 16) + (parts[2] << 8) + parts[3];
+}
+
+function isIpInCidr(ip, cidr) {
+  if (!cidr.includes('/')) {
+    return ip === cidr;
+  }
+  const [range, bitsStr] = cidr.split('/');
+  const bits = Number(bitsStr);
+  const ipLong = ipToLong(ip);
+  const rangeLong = ipToLong(range);
+  if (ipLong === null || rangeLong === null || Number.isNaN(bits)) {
+    return false;
+  }
+  const mask = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0;
+  return (ipLong & mask) === (rangeLong & mask);
+}
+
+function isMetricsAllowed(req) {
+  if (METRICS_AUTH_TOKEN) {
+    const header = req.headers.authorization || '';
+    const token = header.startsWith('Bearer ') ? header.slice(7).trim() : header.trim();
+    if (token === METRICS_AUTH_TOKEN) {
+      return true;
+    }
+  }
+  const ip = getClientIp(req);
+  return METRICS_ALLOWED_CIDRS.some((cidr) => isIpInCidr(ip, cidr));
+}
+
+app.get('/metrics', (req, res) => {
+  if (!isMetricsAllowed(req)) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+  res.setHeader('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
+  return res.status(200).send(renderPrometheusMetrics());
+});
+
+app.use((req, res, next) => {
+  const start = process.hrtime.bigint();
+  res.on('finish', () => {
+    const durationSeconds = Number(process.hrtime.bigint() - start) / 1e9;
+    recordHttpRequest(req, res, durationSeconds);
+  });
+  next();
+});
+
 app.use(
   helmet({
     contentSecurityPolicy: {
@@ -257,247 +424,6 @@ function searchMarketsInMemory({ q, category, status }) {
 
   if (term) {
     results.sort((a, b) => {
-      const aScore = (a.question.toLowerCase().includes(term) ? 2 : 0) +
-        (a.description.toLowerCase().includes(term) ? 1 : 0);
-      const bScore = (b.question.toLowerCase().includes(term) ? 2 : 0) +
-        (b.description.toLowerCase().includes(term) ? 1 : 0);
-      return bScore - aScore;
-    });
-  }
+      co
 
-  return results.map(normalizeMarket);
-}
-
-app.get('/api/markets', (req, res) => {
-  const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
-  const category = typeof req.query.category === 'string' ? req.query.category.trim().toLowerCase() : '';
-  const status = typeof req.query.status === 'string' ? req.query.status.trim().toLowerCase() : '';
-
-  if (category && !MARKET_CATEGORIES.includes(category)) {
-    return res.status(400).json({
-      error: 'Bad Request',
-      message: `Invalid category. Allowed values: ${MARKET_CATEGORIES.join(', ')}`,
-    });
-  }
-  if (status && !MARKET_STATUSES.includes(status)) {
-    return res.status(400).json({
-      error: 'Bad Request',
-      message: `Invalid status. Allowed values: ${MARKET_STATUSES.join(', ')}`,
-    });
-  }
-
-  const filters = { q: q || null, category: category || null, status: status || null };
-  const query = buildMarketSearchQuery(filters);
-  const results = searchMarketsInMemory(filters);
-
-  return res.json({
-    data: results,
-    meta: {
-      count: results.length,
-      filters,
-      query,
-    },
-  });
-});
-
-const openApiSpec = {
-  openapi: '3.1.0',
-  info: {
-    title: 'Handsoff API',
-    version: '1.0.0',
-    description: 'Automated OpenAPI specification for the Handsoff backend.',
-  },
-  servers: [{ url: '/', description: 'Current server' }],
-  components: {
-    securitySchemes: {
-      WalletAddress: {
-        type: 'apiKey',
-        in: 'header',
-        name: 'X-Wallet-Address',
-        description: 'Wallet address used to identify authenticated callers.',
-      },
-      IndexerHook: {
-        type: 'apiKey',
-        in: 'header',
-        name: 'X-Indexer-Hook',
-        description: 'Trusted indexer hook token for whitelisted integrations.',
-      },
-    },
-    schemas: {
-      HealthResponse: {
-        type: 'object',
-        properties: {
-          status: { type: 'string', example: 'ok' },
-        },
-        required: ['status'],
-      },
-      RateLimitError: {
-        type: 'object',
-        properties: {
-          error: { type: 'string', example: 'Too Many Requests' },
-          message: { type: 'string', example: 'Rate limit exceeded. Please retry later.' },
-          retryAfter: { type: 'integer', example: 60 },
-        },
-        required: ['error', 'message', 'retryAfter'],
-      },
-      Market: {
-        type: 'object',
-        properties: {
-          id: { type: 'string' },
-          question: { type: 'string' },
-          description: { type: 'string' },
-          category: { type: 'string', enum: MARKET_CATEGORIES },
-          status: { type: 'string', enum: MARKET_STATUSES },
-          createdAt: { type: 'string', nullable: true },
-        },
-        required: ['id', 'question', 'category', 'status'],
-      },
-    },
-  },
-  paths: {
-    '/health': {
-      get: {
-        summary: 'Service health check',
-        tags: ['System'],
-        responses: {
-          200: {
-            description: 'Service is healthy',
-            content: {
-              'application/json': {
-                schema: { $ref: '#/components/schemas/HealthResponse' },
-              },
-            },
-          },
-          429: {
-            description: 'Rate limit exceeded',
-            content: {
-              'application/json': {
-                schema: { $ref: '#/components/schemas/RateLimitError' },
-              },
-            },
-          },
-        },
-      },
-    },
-    '/api/markets': {
-      get: {
-        summary: 'Search and filter markets',
-        tags: ['Markets'],
-        parameters: [
-          { name: 'q', in: 'query', schema: { type: 'string' }, description: 'Full-text search term' },
-          { name: 'category', in: 'query', schema: { type: 'string', enum: MARKET_CATEGORIES } },
-          { name: 'status', in: 'query', schema: { type: 'string', enum: MARKET_STATUSES } },
-        ],
-        responses: {
-          200: {
-            description: 'Matching markets ordered by relevance',
-            content: {
-              'application/json': {
-                schema: {
-                  type: 'object',
-                  properties: {
-                    data: { type: 'array', items: { $ref: '#/components/schemas/Market' } },
-                    meta: { type: 'object' },
-                  },
-                },
-              },
-            },
-          },
-          400: { description: 'Invalid category or status' },
-          429: {
-            description: 'Rate limit exceeded',
-            content: {
-              'application/json': {
-                schema: { $ref: '#/components/schemas/RateLimitError' },
-              },
-            },
-          },
-        },
-      },
-    },
-  },
-};
-
-app.get('/api/docs/json', (req, res) => {
-  res.json(openApiSpec);
-});
-
-app.use('/api/docs', swaggerUi.serve, swaggerUi.setup(openApiSpec));
-
-app.get('/health', (req, res) => {
-  res.json({ status: 'ok' });
-});
-
-function getAuditDb() {
-  // Lazy require so the API can boot without a DB in non-DB environments.
-  // eslint-disable-next-line global-require
-  const { Pool } = require('pg');
-  if (!getAuditDb.pool) {
-    getAuditDb.pool = new Pool({ connectionString: process.env.DATABASE_URL });
-  }
-  return getAuditDb.pool;
-}
-
-function requireAuditor(req, res, next) {
-  const expected = process.env.AUDIT_API_TOKEN;
-  const provided = req.get('authorization') || '';
-  const token = provided.startsWith('Bearer ') ? provided.slice(7) : '';
-  if (!expected || token !== expected) {
-    return res.status(401).json({ error: 'unauthorized' });
-  }
-  return next();
-}
-
-// Read-only querying API for security auditors over the immutable audit_logs table.
-app.get('/audit-logs', requireAuditor, async (req, res) => {
-  const { actor, action, entity_type: entityType, entity_id: entityId } = req.query;
-  const limit = Math.min(parseInt(req.query.limit, 10) || 100, 500);
-  const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
-
-  const clauses = [];
-  const params = [];
-  const addFilter = (column, value) => {
-    if (value !== undefined && value !== '') {
-      params.push(value);
-      clauses.push(`${column} = $${params.length}`);
-    }
-  };
-  addFilter('actor', actor);
-  addFilter('action', action);
-  addFilter('entity_type', entityType);
-  addFilter('entity_id', entityId);
-
-  const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-  params.push(limit, offset);
-  const sql = `SELECT id, actor, action, entity_type, entity_id, ip_address, metadata, created_at
-    FROM audit_logs ${where}
-    ORDER BY created_at DESC
-    LIMIT $${params.length - 1} OFFSET $${params.length}`;
-
-  try {
-    const { rows } = await getAuditDb().query(sql, params);
-    res.json({ data: rows, limit, offset });
-  } catch (err) {
-    console.error('[api] audit-logs query failed:', err.message);
-    res.status(500).json({ error: 'query_failed' });
-  }
-});
-
-async function start() {
-  if (process.env.DATABASE_URL) {
-    await runMigrations({ direction: 'up' });
-  }
-  const port = process.env.PORT || 3000;
-  app.listen(port, () => {
-    console.log(`[api] listening on ${port}`);
-  });
-}
-
-if (require.main === module) {
-  start().catch((err) => {
-    console.error('[api] failed to start:', err.message);
-    process.exit(1);
-  });
-}
-
-module.exports = app;
+/* … truncated 7540 chars — edit only what you need near the top … */

@@ -32,6 +32,8 @@ export interface AlertPayload {
   fields?: Record<string, string | number>;
   /** Optional ISO timestamp; defaults to now. */
   timestamp?: string;
+  /** Optional deduplication key; identical keys within the cooldown window are coalesced. */
+  dedupeKey?: string;
 }
 
 export interface NotifierConfig {
@@ -43,6 +45,8 @@ export interface NotifierConfig {
   rateLimit?: number;
   /** Rate-limit window in milliseconds. Defaults to 60_000. */
   rateLimitWindowMs?: number;
+  /** Deduplication cooldown window in milliseconds. Defaults to 300_000 (5 minutes). */
+  dedupeWindowMs?: number;
 }
 
 /**
@@ -93,6 +97,18 @@ const SEVERITY_LABELS: Record<AlertSeverity, string> = {
   medium: 'MEDIUM',
   low: 'LOW',
 };
+
+/** Maximum number of webhook delivery attempts (initial + retries). */
+export const MAX_WEBHOOK_ATTEMPTS = 3;
+
+/** Base backoff delay in milliseconds for webhook retries. */
+export const WEBHOOK_BASE_BACKOFF_MS = 500;
+
+/** Per-request timeout for outbound webhook calls. */
+export const WEBHOOK_TIMEOUT_MS = 5_000;
+
+/** Default deduplication cooldown window (5 minutes). */
+export const DEFAULT_DEDUPE_WINDOW_MS = 5 * 60_000;
 
 /**
  * Normalize Unicode homoglyphs to their ASCII equivalents.
@@ -236,87 +252,6 @@ export class UserWebhookRegistry {
   /** Register or replace the webhook URL + secret for a user. */
   register(userId: string, url: string, secret: string): UserWebhookRegistration {
     const registration: UserWebhookRegistration = { url, secret, enabled: true };
-    this.registrations.set(userId, registration);
-    return registration;
-  }
+    this.registr
 
-  /** Remove a user's webhook registration. Returns true when one existed. */
-  remove(userId: string): boolean {
-    return this.registrations.delete(userId);
-  }
-
-  /** Fetch a user's registration, if any. */
-  get(userId: string): UserWebhookRegistration | undefined {
-    return this.registrations.get(userId);
-  }
-}
-
-/**
- * Delivery worker that signs and POSTs user notifications, retrying failed
- * deliveries up to {@link MAX_DELIVERY_ATTEMPTS} times with exponential
- * backoff.
- */
-export class UserNotificationWorker {
-  constructor(
-    private readonly registry: UserWebhookRegistry,
-    private readonly sleep: (ms: number) => Promise<void> = (ms) =>
-      new Promise((resolve) => setTimeout(resolve, ms)),
-  ) {}
-
-  /**
-   * Deliver a notification to a user's registered webhook. Returns true when
-   * a delivery succeeded, false when the user has no active webhook or all
-   * attempts failed.
-   */
-  async deliver(userId: string, payload: UserNotificationPayload): Promise<boolean> {
-    const registration = this.registry.get(userId);
-    if (!registration || !registration.enabled) {
-      return false;
-    }
-
-    const body = JSON.stringify(payload);
-    const signature = signPayload(registration.secret, body);
-
-    for (let attempt = 1; attempt <= MAX_DELIVERY_ATTEMPTS; attempt += 1) {
-      try {
-        const res = await fetch(registration.url, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            [SIGNATURE_HEADER]: signature,
-          },
-          body,
-        });
-        if (res.ok) {
-          return true;
-        }
-      } catch {
-        // Network error: fall through to retry.
-      }
-
-      if (attempt < MAX_DELIVERY_ATTEMPTS) {
-        await this.sleep(backoffDelayMs(attempt));
-      }
-    }
-
-    return false;
-  }
-
-  /** Notify a user that one of their bets resolved as a winner. */
-  async notifyBetWon(userId: string, data: Record<string, unknown>): Promise<boolean> {
-    return this.deliver(userId, {
-      event: 'bet.won',
-      occurredAt: new Date().toISOString(),
-      data,
-    });
-  }
-
-  /** Notify a user that they earned a referral commission. */
-  async notifyReferralCommission(userId: string, data: Record<string, unknown>): Promise<boolean> {
-    return this.deliver(userId, {
-      event: 'referral.commission',
-      occurredAt: new Date().toISOString(),
-      data,
-    });
-  }
-}
+/* … truncated 2469 chars — edit only what you need near the top … */
