@@ -436,3 +436,11 @@ fn test_legacy_user_without_referrer() {
     assert_eq!(s.client.get_referrer(&legacy_user), None);
     assert!(!s.client.has_referrer(&legacy_user));
 }
+
+
+#[test]
+fn referral_error_discriminants_are_distinct() {
+    assert_eq!(ReferralError::AlreadyInitialized as u32, 1);
+    assert_eq!(ReferralError::SelfReferral as u32, 5);
+    assert_ne!(ReferralError::UnauthorizedCaller, ReferralError::NotAdmin);
+}
