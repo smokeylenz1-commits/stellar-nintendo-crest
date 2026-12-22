@@ -1,14 +1,13 @@
-const express = require('express');
-const helmet = require('helmet');
-const cors = require('cors');
+const { Pool } = require('pg');
+const { createClient } = require('redis');
+const swaggerUi = require('swagger-ui-express');
+const { logger } = require('./lib/logger');
 const { run: runMigrations } = require('./db/migrate');
+const createApp = require('./app');
 
-const app = express();
-
-const allowedOrigins = (process.env.CORS_ALLOWED_ORIGINS || 'https://app.example.com,https://www.example.com')
-  .split(',')
-  .map((origin) => origin.trim())
-  .filter(Boolean);
+const PORT = Number(process.env.PORT || 3000);
+const DATABASE_URL = process.env.DATABASE_URL || '';
+const REDIS_URL = process.env.REDIS_URL || '';
 
 const PUBLIC_RATE_LIMIT = Number(process.env.RATE_LIMIT_PUBLIC || 60);
 const AUTH_RATE_LIMIT = Number(process.env.RATE_LIMIT_AUTH || 300);
@@ -24,15 +23,77 @@ const trustedIndexerHooks = (process.env.RATE_LIMIT_TRUSTED_HOOKS || '')
   .map((hook) => hook.trim())
   .filter(Boolean);
 
+let pool = null;
 let redisClient = null;
-if (process.env.REDIS_URL) {
-  redisClient = createClient({ url: process.env.REDIS_URL });
+
+/**
+ * Initialize PostgreSQL connection pool.
+ * Returns null if DATABASE_URL is not configured.
+ */
+async function initializePool() {
+  if (!DATABASE_URL) {
+    logger.warn('DATABASE_URL not configured; database features will be unavailable');
+    return null;
+  }
+
+  pool = new Pool({ connectionString: DATABASE_URL });
+  
+  // Test the connection
+  const client = await pool.connect();
+  try {
+    await client.query('SELECT 1');
+    logger.info('PostgreSQL connection established');
+  } finally {
+    client.release();
+  }
+
+  return pool;
+}
+
+/**
+ * Initialize Redis client for rate limiting and caching.
+ * Returns null if REDIS_URL is not configured.
+ */
+async function initializeRedis() {
+  if (!REDIS_URL) {
+    logger.warn('REDIS_URL not configured; using in-memory rate limiting');
+    return null;
+  }
+
+  redisClient = createClient({ url: REDIS_URL });
+  
   redisClient.on('error', (err) => {
-    console.error('Redis rate limit store error:', err.message);
+    logger.error('Redis connection error', { error: err.message });
   });
-  redisClient.connect().catch((err) => {
-    console.error('Redis rate limit store connection failed:', err.message);
-  });
+
+  try {
+    await redisClient.connect();
+    logger.info('Redis connection established');
+  } catch (err) {
+    logger.error('Redis connection failed; falling back to in-memory rate limiting', {
+      error: err.message,
+    });
+    redisClient = null;
+  }
+
+  return redisClient;
+}
+
+/**
+ * Run database migrations with the pool.
+ */
+async function runDatabaseMigrations() {
+  if (!pool) {
+    logger.info('Skipping migrations: database not configured');
+    return;
+  }
+
+  try {
+    await runMigrations({ pool, direction: 'up' });
+  } catch (err) {
+    logger.error('Migration failed', { error: err.message });
+    throw err;
+  }
 }
 
 // In-memory fallback token bucket store used when Redis is unavailable.
@@ -100,7 +161,9 @@ async function consumeToken(key, limit, windowMs) {
       });
       return { allowed: Number(result[0]) === 1, remaining: Number(result[1]) };
     } catch (err) {
-      console.error('Redis rate limit eval failed, falling back to memory:', err.message);
+      logger.error('Redis rate limit eval failed, falling back to memory', {
+        error: err.message,
+      });
     }
   }
 
@@ -149,281 +212,211 @@ async function rateLimitMiddleware(req, res, next) {
   }
 }
 
-// --- Prometheus metrics registry (issue #405) ---
-// Aggregates pg-pool gauges (db/pool-telemetry.ts), HTTP request metrics, and
-// indexer metrics (indexer/metrics.ts) into Prometheus text exposition format.
-const METRICS_AUTH_TOKEN = process.env.METRICS_AUTH_TOKEN || '';
-const METRICS_ALLOWED_CIDRS = (process.env.METRICS_ALLOWED_CIDRS || '127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16')
-  .split(',')
-  .map((cidr) => cidr.trim())
-  .filter(Boolean);
-
-const HTTP_DURATION_BUCKETS = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10];
-
-const httpMetrics = {
-  requests: new Map(), // key: `${method}|${route}|${status}` -> count
-  durations: new Map(), // key: `${method}|${route}` -> { buckets: number[], sum, count }
-};
-
-function normalizeRoute(req) {
-  if (req.route && req.route.path) {
-    return `${req.baseUrl || ''}${req.route.path}`;
-  }
-  return req.path || 'unknown';
-}
-
-function recordHttpRequest(req, res, durationSeconds) {
-  const method = req.method;
-  const route = normalizeRoute(req);
-  const status = String(res.statusCode);
-  const reqKey = `${method}|${route}|${status}`;
-  httpMetrics.requests.set(reqKey, (httpMetrics.requests.get(reqKey) || 0) + 1);
-
-  const durKey = `${method}|${route}`;
-  let entry = httpMetrics.durations.get(durKey);
-  if (!entry) {
-    entry = { buckets: new Array(HTTP_DURATION_BUCKETS.length).fill(0), sum: 0, count: 0 };
-    httpMetrics.durations.set(durKey, entry);
-  }
-  entry.sum += durationSeconds;
-  entry.count += 1;
-  for (let i = 0; i < HTTP_DURATION_BUCKETS.length; i += 1) {
-    if (durationSeconds <= HTTP_DURATION_BUCKETS[i]) {
-      entry.buckets[i] += 1;
-    }
-  }
-}
-
-function escapeLabelValue(value) {
-  return String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
-}
-
-function renderHttpMetrics() {
-  const lines = [];
-  lines.push('# HELP http_requests_total Total number of HTTP requests.');
-  lines.push('# TYPE http_requests_total counter');
-  for (const [key, count] of httpMetrics.requests.entries()) {
-    const [method, route, status] = key.split('|');
-    lines.push(
-      `http_requests_total{method="${escapeLabelValue(method)}",route="${escapeLabelValue(route)}",status="${escapeLabelValue(status)}"} ${count}`
-    );
-  }
-
-  lines.push('# HELP http_request_duration_seconds HTTP request latency in seconds.');
-  lines.push('# TYPE http_request_duration_seconds histogram');
-  for (const [key, entry] of httpMetrics.durations.entries()) {
-    const [method, route] = key.split('|');
-    const labels = `method="${escapeLabelValue(method)}",route="${escapeLabelValue(route)}"`;
-    for (let i = 0; i < HTTP_DURATION_BUCKETS.length; i += 1) {
-      lines.push(
-        `http_request_duration_seconds_bucket{${labels},le="${HTTP_DURATION_BUCKETS[i]}"} ${entry.buckets[i]}`
-      );
-    }
-    lines.push(`http_request_duration_seconds_bucket{${labels},le="+Inf"} ${entry.count}`);
-    lines.push(`http_request_duration_seconds_sum{${labels}} ${entry.sum}`);
-    lines.push(`http_request_duration_seconds_count{${labels}} ${entry.count}`);
-  }
-  return lines.join('\n');
-}
-
-function renderPoolMetrics() {
-  // pg-pool gauges are updated by db/pool-telemetry.ts via instrumentPool().
-  const gauges = [
-    ['pg_pool_active_connections', 'Number of active PostgreSQL pool connections.', 'pgPoolActiveConnections'],
-    ['pg_pool_idle_connections', 'Number of idle PostgreSQL pool connections.', 'pgPoolIdleConnections'],
-    ['pg_pool_waiting_queries', 'Number of queries waiting for a PostgreSQL connection.', 'pgPoolWaitingQueries'],
-  ];
-  const lines = [];
-  for (const [name, help, key] of gauges) {
-    const value = Number(globalThis[key] ?? 0);
-    lines.push(`# HELP ${name} ${help}`);
-    lines.push(`# TYPE ${name} gauge`);
-    lines.push(`${name} ${Number.isFinite(value) ? value : 0}`);
-  }
-  return lines.join('\n');
-}
-
-function renderIndexerMetrics() {
-  // Indexer metrics are registered on the shared registry in indexer/metrics.ts.
-  try {
-    const indexerMetrics = require('./indexer/metrics');
-    if (indexerMetrics && typeof indexerMetrics.render === 'function') {
-      return indexerMetrics.render();
-    }
-    if (indexerMetrics && typeof indexerMetrics.getMetrics === 'function') {
-      return indexerMetrics.getMetrics();
-    }
-  } catch (err) {
-    // Indexer metrics module is optional; ignore if unavailable.
-  }
-  return '';
-}
-
-function renderPrometheusMetrics() {
-  const sections = [renderHttpMetrics(), renderPoolMetrics(), renderIndexerMetrics()].filter(Boolean);
-  return `${sections.join('\n')}\n`;
-}
-
-function ipToLong(ip) {
-  const parts = ip.split('.').map((p) => Number(p));
-  if (parts.length !== 4 || parts.some((p) => Number.isNaN(p) || p < 0 || p > 255)) {
-    return null;
-  }
-  return ((parts[0] << 24) >>> 0) + (parts[1] << 16) + (parts[2] << 8) + parts[3];
-}
-
-function isIpInCidr(ip, cidr) {
-  if (!cidr.includes('/')) {
-    return ip === cidr;
-  }
-  const [range, bitsStr] = cidr.split('/');
-  const bits = Number(bitsStr);
-  const ipLong = ipToLong(ip);
-  const rangeLong = ipToLong(range);
-  if (ipLong === null || rangeLong === null || Number.isNaN(bits)) {
-    return false;
-  }
-  const mask = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0;
-  return (ipLong & mask) === (rangeLong & mask);
-}
-
-function isMetricsAllowed(req) {
-  if (METRICS_AUTH_TOKEN) {
-    const header = req.headers.authorization || '';
-    const token = header.startsWith('Bearer ') ? header.slice(7).trim() : header.trim();
-    if (token === METRICS_AUTH_TOKEN) {
-      return true;
-    }
-  }
-  const ip = getClientIp(req);
-  return METRICS_ALLOWED_CIDRS.some((cidr) => isIpInCidr(ip, cidr));
-}
-
-app.get('/metrics', (req, res) => {
-  if (!isMetricsAllowed(req)) {
-    return res.status(403).json({ error: 'Forbidden' });
-  }
-  res.setHeader('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
-  return res.status(200).send(renderPrometheusMetrics());
-});
-
-app.use((req, res, next) => {
-  const start = process.hrtime.bigint();
-  res.on('finish', () => {
-    const durationSeconds = Number(process.hrtime.bigint() - start) / 1e9;
-    recordHttpRequest(req, res, durationSeconds);
-  });
-  next();
-});
-
-app.use(
-  helmet({
-    contentSecurityPolicy: {
-      directives: {
-        defaultSrc: ["'self'"],
-        scriptSrc: ["'self'", 'https://trusted-cdn.example.com'],
-        connectSrc: ["'self'", ...allowedOrigins],
-        imgSrc: ["'self'", 'data:'],
-        styleSrc: ["'self'", "'unsafe-inline'"],
-        objectSrc: ["'none'"],
-        frameAncestors: ["'none'"],
-        baseUri: ["'self'"],
-        formAction: ["'self'"],
-        upgradeInsecureRequests: [],
-      },
-    },
-    strictTransportSecurity: {
-      maxAge: 31536000,
-      includeSubDomains: true,
-      preload: true,
-    },
-    frameguard: { action: 'deny' },
-    noSniff: true,
-    referrerPolicy: { policy: 'no-referrer' },
-  })
-);
-
-app.use(
-  cors({
-    origin(origin, callback) {
-      if (!origin || allowedOrigins.includes(origin)) {
-        return callback(null, true);
-      }
-      return callback(new Error('Not allowed by CORS'));
-    },
-    credentials: true,
-    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Wallet-Address', 'X-Indexer-Hook'],
-  })
-);
-
-app.use(express.json());
-
-app.use(rateLimitMiddleware);
-
 const MARKET_CATEGORIES = ['crypto', 'sports', 'tech', 'politics'];
 const MARKET_STATUSES = ['active', 'resolved', 'closed'];
 
-// In-memory market store used by the search/filter endpoint. When a PostgreSQL
-// pool is configured, the same query shape is executed against the markets
-// table which carries a GIN index on the tsvector of question + description.
-const markets = [];
+// OpenAPI/Swagger documentation spec
+const openApiSpec = {
+  openapi: '3.0.0',
+  info: {
+    title: 'Stellar Predict API',
+    version: '1.0.0',
+    description: 'Prediction markets on Stellar blockchain',
+  },
+  servers: [
+    { url: 'http://localhost:3000', description: 'Development' },
+    { url: 'https://api.example.com', description: 'Production' },
+  ],
+  components: {
+    schemas: {
+      HealthResponse: {
+        type: 'object',
+        properties: {
+          status: { type: 'string', example: 'ok' },
+        },
+        required: ['status'],
+      },
+      RateLimitError: {
+        type: 'object',
+        properties: {
+          error: { type: 'string', example: 'Too Many Requests' },
+          message: { type: 'string', example: 'Rate limit exceeded. Please retry later.' },
+          retryAfter: { type: 'integer', example: 60 },
+        },
+        required: ['error', 'message', 'retryAfter'],
+      },
+      Market: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          question: { type: 'string' },
+          description: { type: 'string' },
+          category: { type: 'string', enum: MARKET_CATEGORIES },
+          status: { type: 'string', enum: MARKET_STATUSES },
+          createdAt: { type: 'string', nullable: true },
+        },
+        required: ['id', 'question', 'category', 'status'],
+      },
+    },
+  },
+  paths: {
+    '/health': {
+      get: {
+        summary: 'Service health check',
+        tags: ['System'],
+        responses: {
+          200: {
+            description: 'Service is healthy',
+            content: {
+              'application/json': {
+                schema: { $ref: '#/components/schemas/HealthResponse' },
+              },
+            },
+          },
+          429: {
+            description: 'Rate limit exceeded',
+            content: {
+              'application/json': {
+                schema: { $ref: '#/components/schemas/RateLimitError' },
+              },
+            },
+          },
+        },
+      },
+    },
+    '/api/markets': {
+      get: {
+        summary: 'Search and filter markets',
+        tags: ['Markets'],
+        parameters: [
+          { name: 'q', in: 'query', schema: { type: 'string' }, description: 'Full-text search term' },
+          { name: 'category', in: 'query', schema: { type: 'string', enum: MARKET_CATEGORIES } },
+          { name: 'status', in: 'query', schema: { type: 'string', enum: MARKET_STATUSES } },
+        ],
+        responses: {
+          200: {
+            description: 'Matching markets ordered by relevance',
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    data: { type: 'array', items: { $ref: '#/components/schemas/Market' } },
+                    meta: { type: 'object' },
+                  },
+                },
+              },
+            },
+          },
+          400: { description: 'Invalid category or status' },
+          429: {
+            description: 'Rate limit exceeded',
+            content: {
+              'application/json': {
+                schema: { $ref: '#/components/schemas/RateLimitError' },
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+};
 
-function normalizeMarket(market) {
-  return {
-    id: market.id,
-    question: market.question,
-    description: market.description || '',
-    category: market.category,
-    status: market.status,
-    createdAt: market.createdAt || null,
-  };
-}
+/**
+ * Bootstrap and start the application server.
+ */
+async function start() {
+  try {
+    logger.info('Starting server', { port: PORT });
 
-function buildMarketSearchQuery({ q, category, status }) {
-  const conditions = [];
-  const params = [];
+    // Initialize PostgreSQL pool (optional, fails gracefully if not configured)
+    pool = await initializePool();
 
-  if (q) {
-    params.push(q);
-    conditions.push(
-      `to_tsvector('english', coalesce(question, '') || ' ' || coalesce(description, '')) @@ plainto_tsquery('english', $${params.length})`
-    );
-  }
-  if (category) {
-    params.push(category);
-    conditions.push(`category = $${params.length}`);
-  }
-  if (status) {
-    params.push(status);
-    conditions.push(`status = $${params.length}`);
-  }
+    // Initialize Redis (optional, falls back to in-memory)
+    redisClient = await initializeRedis();
 
-  const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-  const orderBy = q
-    ? `ORDER BY ts_rank(to_tsvector('english', coalesce(question, '') || ' ' || coalesce(description, '')), plainto_tsquery('english', $1)) DESC`
-    : 'ORDER BY created_at DESC';
+    // Run database migrations if pool is available
+    await runDatabaseMigrations();
 
-  return {
-    text: `SELECT id, question, description, category, status, created_at FROM markets ${where} ${orderBy}`,
-    params,
-  };
-}
+    // Create Express app with factory function
+    const app = createApp();
 
-function searchMarketsInMemory({ q, category, status }) {
-  const term = q ? q.toLowerCase() : null;
-  const results = markets.filter((market) => {
-    if (category && market.category !== category) return false;
-    if (status && market.status !== status) return false;
-    if (term) {
-      const haystack = `${market.question} ${market.description}`.toLowerCase();
-      if (!haystack.includes(term)) return false;
+    // Store references for middleware and routes to access
+    if (pool) {
+      app.set('db', pool);
     }
-    return true;
-  });
+    if (redisClient) {
+      app.set('redis', redisClient);
+    }
 
-  if (term) {
-    results.sort((a, b) => {
-      co
+    // Apply rate limiting middleware
+    app.use(rateLimitMiddleware);
 
-/* … truncated 7540 chars — edit only what you need near the top … */
+    // OpenAPI/Swagger endpoints
+    app.get('/api/docs/json', (req, res) => {
+      res.json(openApiSpec);
+    });
+
+    app.use('/api/docs', swaggerUi.serve, swaggerUi.setup(openApiSpec));
+
+    // Health check endpoint
+    app.get('/health', (req, res) => {
+      res.json({ status: 'ok' });
+    });
+
+    // Create HTTP server
+    const server = app.listen(PORT, '0.0.0.0', () => {
+      logger.info('Server started', { port: PORT });
+    });
+
+    // Graceful shutdown handlers
+    const shutdown = async (signal) => {
+      logger.info(`Received ${signal}; shutting down gracefully`);
+
+      // Close HTTP server (stop accepting new connections)
+      server.close(async () => {
+        logger.info('HTTP server closed');
+
+        try {
+          // Drain Redis connections
+          if (redisClient && redisClient.isOpen) {
+            await redisClient.quit();
+            logger.info('Redis connection closed');
+          }
+
+          // Drain PostgreSQL connections
+          if (pool) {
+            await pool.end();
+            logger.info('PostgreSQL pool closed');
+          }
+
+          process.exit(0);
+        } catch (err) {
+          logger.error('Error during shutdown', { error: err.message });
+          process.exit(1);
+        }
+      });
+
+      // Force shutdown after 30 seconds
+      setTimeout(() => {
+        logger.error('Forced shutdown after 30 second timeout');
+        process.exit(1);
+      }, 30 * 1000);
+    };
+
+    process.on('SIGTERM', () => shutdown('SIGTERM'));
+    process.on('SIGINT', () => shutdown('SIGINT'));
+
+  } catch (err) {
+    logger.error('Failed to start server', { error: err.message });
+    process.exit(1);
+  }
+}
+
+// Start the server if this is the main module
+if (require.main === module) {
+  start();
+}
+
+module.exports = { start, createApp };
