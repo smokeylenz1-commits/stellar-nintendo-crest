@@ -363,4 +363,112 @@ mod property_tests {
         );
         assert_invariant(&ctx);
     }
+
+    // ── Property test: O(1) check_invariant matches full scan over 50+ markets ──
+
+    /// Full-scan reference implementation: sums per-market pool liabilities and
+    /// escrowed bonds by loading every persistent `Market` entry.
+    fn full_scan_totals(ctx: &Ctx<'_>, next_id: u64) -> (i128, i128) {
+        let mut pool_sum: i128 = 0;
+        let mut bonds_sum: i128 = 0;
+        for id in 0..next_id {
+            let market: Market = ctx
+                .env
+                .storage()
+                .persistent()
+                .get(&crate::DataKey::Market(id))
+                .expect("market entry must exist");
+            pool_sum += market.yes_pool + market.no_pool;
+            bonds_sum += market.escrowed_bonds;
+        }
+        (pool_sum, bonds_sum)
+    }
+
+    #[test]
+    fn prop_o1_invariant_matches_full_scan_across_many_markets() {
+        let ctx = make_ctx();
+        let mut rng = Lcg(0x5EED_1234_ABCD_9876);
+
+        let market_count: u64 = 55;
+        let mut market_ids: Vec<u64> = Vec::new();
+        let mut bond_posters: Vec<(u64, soroban_sdk::Address, i128)> = Vec::new();
+
+        // Create 55 markets, each with varied bets and (for some) escrowed bonds.
+        for i in 0..market_count {
+            let market_id = ctx.client.create_market(
+                &ctx.admin,
+                &String::from_str(&ctx.env, "Multi-market invariant"),
+                &String::from_str(&ctx.env, "https://example.com"),
+                &Category::Crypto,
+                &3600_u64,
+            );
+            market_ids.push(market_id);
+
+            // 1..=3 bets per market with varied sides and amounts.
+            let bet_count = (rng.next() % 3) + 1;
+            for _ in 0..bet_count {
+                let bettor = soroban_sdk::Address::generate(&ctx.env);
+                let amount = rng.next_in(1, 50_000);
+                let side = rng.next_bool();
+                ctx.xlm_admin.mint(&bettor, &amount);
+                ctx.client.place_bet(&bettor, &market_id, &side, &amount);
+            }
+
+            // Escrow a bond on every third market.
+            if i % 3 == 0 {
+                let poster = soroban_sdk::Address::generate(&ctx.env);
+                let bond_amount = rng.next_in(100, 5_000);
+                ctx.xlm_admin.mint(&poster, &bond_amount);
+                ctx.client.escrow_bond(&poster, &market_id, &bond_amount);
+                bond_posters.push((market_id, poster, bond_amount));
+            }
+
+            // After each market's mutations, O(1) report must match full scan.
+            let (expected_pool, expected_bonds) = full_scan_totals(&ctx, market_id + 1);
+            let report = ctx.client.check_invariant();
+            assert!(report.holds, "invariant must hold after market {}", i);
+            assert_eq!(
+                report.pool_sum, expected_pool,
+                "O(1) pool_sum must match full scan after market {}",
+                i
+            );
+            assert_eq!(
+                report.escrowed_bonds, expected_bonds,
+                "O(1) escrowed_bonds must match full scan after market {}",
+                i
+            );
+        }
+
+        // Release a subset of bonds and re-verify synchronization.
+        for (market_id, poster, bond_amount) in bond_posters.iter().take(5) {
+            ctx.client.release_bond(&ctx.admin, market_id, poster, bond_amount);
+            let (expected_pool, expected_bonds) = full_scan_totals(&ctx, market_count);
+            let report = ctx.client.check_invariant();
+            assert!(report.holds, "invariant must hold after bond release");
+            assert_eq!(report.pool_sum, expected_pool);
+            assert_eq!(report.escrowed_bonds, expected_bonds);
+        }
+
+        // Resolve and claim on a few markets, verifying totals stay in sync.
+        for market_id in market_ids.iter().take(5) {
+            ctx.client.resolve_market(&ctx.admin, market_id, &true);
+            let (expected_pool, expected_bonds) = full_scan_totals(&ctx, market_count);
+            let report = ctx.client.check_invariant();
+            assert!(report.holds, "invariant must hold after resolution");
+            assert_eq!(report.pool_sum, expected_pool);
+            assert_eq!(report.escrowed_bonds, expected_bonds);
+        }
+
+        // Final full-scan comparison across all 55 markets.
+        let (expected_pool, expected_bonds) = full_scan_totals(&ctx, market_count);
+        let report = ctx.client.check_invariant();
+        assert!(report.holds);
+        assert_eq!(report.pool_sum, expected_pool);
+        assert_eq!(report.escrowed_bonds, expected_bonds);
+        assert_eq!(
+            report.expected_balance,
+            report.accumulated_fees + expected_pool + expected_bonds,
+            "expected_balance must equal fees + full-scan pools + full-scan bonds"
+        );
+    }
 }

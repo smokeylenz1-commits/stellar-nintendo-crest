@@ -3,6 +3,11 @@
 use soroban_sdk::{contract, contractimpl, contracttype, token, Address, Env, Map, String, Symbol, Vec};
 
 pub mod invariant;
+pub mod math;
+pub mod storage;
+
+use math::MathError;
+use storage::DataKey;
 
 /// Default slippage tolerance in basis points (1% = 100 bps).
 /// Used by `place_bet_with_slippage` when the caller passes `0`.
@@ -30,6 +35,20 @@ pub enum ContractError {
     SlippageExceeded = 1,
     /// Provided slippage tolerance exceeds the maximum allowed value (50%).
     InvalidSlippage = 2,
+    /// An arithmetic operation overflowed or divided by zero.
+    MathOverflow = 3,
+    /// A required storage entry was missing.
+    NotFound = 4,
+}
+
+impl ContractError {
+    /// Maps a `MathError` from `math.rs` onto the contract's error space.
+    pub fn from_math(err: MathError) -> Self {
+        match err {
+            MathError::Overflow => ContractError::MathOverflow,
+            MathError::DivisionByZero => ContractError::MathOverflow,
+        }
+    }
 }
 
 #[contracttype]
@@ -124,22 +143,23 @@ impl PredictionMarket {
             fee_bps,
             accumulated_fees: 0,
         };
-        env.storage().instance().set(&Symbol::new(&env, "config"), &config);
-        env.storage().instance().set(&Symbol::new(&env, "token"), &token);
-        env.storage().instance().set(&Symbol::new(&env, "next_id"), &0u64);
+        storage::set_config(&env, &config);
+        storage::set_token(&env, &token);
+        storage::set_next_id(&env, 0u64);
         // Record the required multi-sig policy (3-of-5) for privileged ops.
         let policy = AdminPolicy {
             threshold: 3,
             total_signers: 5,
         };
-        env.storage().instance().set(&Symbol::new(&env, "admin_policy"), &policy);
+        storage::set_admin_policy(&env, &policy);
+        // Incremental global accounting totals (#381).
+        storage::set_total_pool_liability(&env, 0);
+        storage::set_total_escrowed_bonds(&env, 0);
     }
 
     /// Returns the configured multi-signature admin policy (threshold/signers).
     pub fn admin_policy(env: Env) -> AdminPolicy {
-        env.storage()
-            .instance()
-            .get(&Symbol::new(&env, "admin_policy"))
+        storage::get_admin_policy(&env)
             .unwrap_or(AdminPolicy { threshold: 3, total_signers: 5 })
     }
 
@@ -152,7 +172,7 @@ impl PredictionMarket {
     /// or withdraw platform fees.
     fn require_admin(env: &Env, admin: &Address) {
         admin.require_auth();
-        let config: Config = env.storage().instance().get(&Symbol::new(env, "config")).unwrap();
+        let config: Config = storage::get_config(env).expect("config not set");
         assert!(admin == &config.admin, "not admin");
     }
 
@@ -207,8 +227,8 @@ impl PredictionMarket {
 
     pub fn create_market(env: Env, creator: Address) -> u64 {
         creator.require_auth();
-        let token: Address = env.storage().instance().get(&Symbol::new(&env, "token")).unwrap();
-        let mut next_id: u64 = env.storage().instance().get(&Symbol::new(&env, "next_id")).unwrap_or(0);
+        let token: Address = storage::get_token(&env).expect("token not set");
+        let next_id: u64 = storage::get_next_id(&env);
         let market = Market {
             id: next_id,
             creator,
@@ -220,10 +240,9 @@ impl PredictionMarket {
             outcome: false,
             escrowed_bonds: 0,
         };
-        env.storage().persistent().set(&Self::market_key(&env, next_id), &market);
-        next_id += 1;
-        env.storage().instance().set(&Symbol::new(&env, "next_id"), &next_id);
-        next_id - 1
+        storage::set_market(&env, &market);
+        storage::set_next_id(&env, next_id + 1);
+        next_id
     }
 
     /// Creates a market with a validated title, description, and source URL.
@@ -256,44 +275,31 @@ impl PredictionMarket {
         side_yes: bool,
         amount: i128,
     ) -> (Market, Position) {
-        let mut market: Market = env
-            .storage()
-            .persistent()
-            .get(&Self::market_key(&env, market_id))
-            .expect("market not found");
+        let mut market: Market = storage::get_market(env, market_id).expect("market not found");
 
-        let mut position: Position = env
-            .storage()
-            .persistent()
-            .get(&Self::position_key(&env, market_id, bettor))
+        let mut position: Position = storage::get_position(env, market_id, bettor)
             .unwrap_or(Position { yes: 0, no: 0, claimed: false });
 
         if side_yes {
-            market.total_yes = market
-                .total_yes
-                .checked_add(amount)
+            market.total_yes = math::checked_add(market.total_yes, amount)
                 .expect("total_yes overflow");
-            position.yes = position
-                .yes
-                .checked_add(amount)
+            position.yes = math::checked_add(position.yes, amount)
                 .expect("position.yes overflow");
         } else {
-            market.total_no = market
-                .total_no
-                .checked_add(amount)
+            market.total_no = math::checked_add(market.total_no, amount)
                 .expect("total_no overflow");
-            position.no = position
-                .no
-                .checked_add(amount)
+            position.no = math::checked_add(position.no, amount)
                 .expect("position.no overflow");
         }
 
-        env.storage()
-            .persistent()
-            .set(&Self::market_key(&env, market_id), &market);
-        env.storage()
-            .persistent()
-            .set(&Self::position_key(&env, market_id, bettor), &position);
+        storage::set_market(env, &market);
+        storage::set_position(env, market_id, bettor, &position);
+
+        // Increment the global pool liability total atomically with the bet.
+        let liability = storage::get_total_pool_liability(env);
+        let new_liability = math::checked_add(liability, amount)
+            .expect("total_pool_liability overflow");
+        storage::set_total_pool_liability(env, new_liability);
 
         (market, position)
     }
@@ -302,11 +308,7 @@ impl PredictionMarket {
         // ── CHECKS ────────────────────────────────────────────────────────────
         bettor.require_auth();
         assert!(amount > 0, "amount must be positive");
-        let market: Market = env
-            .storage()
-            .persistent()
-            .get(&Self::market_key(&env, market_id))
-            .expect("market not found");
+        let market: Market = storage::get_market(&env, market_id).expect("market not found");
         assert!(!market.resolved, "market already resolved");
 
         // ── EFFECTS — all state mutations before any external call ────────────
@@ -364,26 +366,19 @@ impl PredictionMarket {
             "ContractError::InvalidSlippage: slippage tolerance exceeds maximum (5000 bps)"
         );
 
-        let market: Market = env
-            .storage()
-            .persistent()
-            .get(&Self::market_key(&env, market_id))
-            .expect("market not found");
+        let market: Market = storage::get_market(&env, market_id).expect("market not found");
         assert!(!market.resolved, "market already resolved");
 
         // ── Slippage check (pure computation, no side effects) ───────────────
         // Compute what the bettor's pool share would be AFTER this bet lands.
         // If it is below their tolerance, revert before any state changes.
         let current_side_pool: i128 = if side_yes { market.total_yes } else { market.total_no };
-        let new_side_pool: i128 = current_side_pool
-            .checked_add(amount)
+        let new_side_pool: i128 = math::checked_add(current_side_pool, amount)
             .expect("new_side_pool overflow");
         // Share in basis points: (amount / new_pool) * 10_000
         // Using checked arithmetic to prevent overflow on large amounts.
-        let acquired_shares_bps: i128 = amount
-            .checked_mul(10_000_i128)
-            .expect("amount * 10_000 overflow")
-            / new_side_pool;
+        let acquired_shares_bps: i128 = math::bps_of(amount, new_side_pool)
+            .expect("ContractError::MathOverflow: share calculation failed");
         assert!(
             acquired_shares_bps >= tolerance_bps as i128,
             "ContractError::SlippageExceeded: acquired pool share is below minimum tolerance"
@@ -404,68 +399,26 @@ impl PredictionMarket {
     /// before constructing a `place_bet_with_slippage` invocation.
     pub fn preview_shares_bps(env: Env, market_id: u64, side_yes: bool, amount: i128) -> u32 {
         assert!(amount > 0, "amount must be positive");
-        let market: Market = env
-            .storage()
-            .persistent()
-            .get(&Self::market_key(&env, market_id))
-            .expect("market not found");
+        let market: Market = storage::get_market(&env, market_id).expect("market not found");
         let current_side_pool: i128 = if side_yes { market.total_yes } else { market.total_no };
-        let new_side_pool: i128 = current_side_pool + amount;
-        ((amount * 10_000_i128) / new_side_pool) as u32
+        let new_side_pool: i128 = math::checked_add(current_side_pool, amount)
+            .expect("new_side_pool overflow");
+        math::bps_of(amount, new_side_pool)
+            .expect("ContractError::MathOverflow: share calculation failed") as u32
     }
 
     pub fn resolve_market(env: Env, admin: Address, market_id: u64, outcome: bool) {
         Self::require_admin(&env, &admin);
-        let mut market: Market = env
-            .storage()
-            .persistent()
-            .get(&Self::market_key(&env, market_id))
-            .expect("market not found");
+        let mut market: Market = storage::get_market(&env, market_id).expect("market not found");
         assert!(!market.resolved, "already resolved");
         market.resolved = true;
         market.outcome = outcome;
-        env.storage().persistent().set(&Self::market_key(&env, market_id), &market);
+        storage::set_market(&env, &market);
     }
 
     pub fn claim(env: Env, claimant: Address, market_id: u64) {
         claimant.require_auth();
-        let mut market: Market = env
-            .storage()
-            .persistent()
-            .get(&Self::market_key(env, market_id))
-            .expect("market not found");
-        assert!(market.resolved, "market not resolved");
-
-        let mut position: Position = env
-            .storage()
-            .persistent()
-            .get(&Self::position_key(env, market_id, user))
-            .expect("no position");
-        assert!(!position.claimed, "already claimed");
-
-        let stake = if market.outcome { position.yes } else { position.no };
-        assert!(stake > 0, "nothing to claim");
-
-        let winning_pool = if market.outcome { market.total_yes } else { market.total_no };
-        let losing_pool = if market.outcome { market.total_no } else { market.total_yes };
-        let payout = if winning_pool > 0 {
-            stake + (losing_pool * stake) / winning_pool
-        } else {
-            stake
-        };
-
-        position.claimed = true;
-        market.claimed += payout;
-
-        env.storage().persistent().set(&Self::market_key(env, market_id), &market);
-        env.storage()
-            .persistent()
-            .set(&Self::position_key(env, market_id, user), &position);
-
-        let token_client = token::Client::new(env, &market.token);
-        token_client.transfer(&env.current_contract_address(), user, &payout);
-
-        payout
+        Self::claim_single(&env, &claimant, market_id)
     }
 
     /// Claims payouts across up to `MAX_BATCH_CLAIM` (10) resolved markets in a
@@ -518,59 +471,28 @@ impl PredictionMarket {
     /// when the invariant is satisfied and `false` when funds are missing
     /// (which should be treated as a critical alert).
     pub fn check_invariant(env: Env) -> InvariantReport {
-        let config: Config = env
-            .storage()
-            .instance()
-            .get(&Symbol::new(&env, "config"))
-            .unwrap_or(Config {
-                admin: env.current_contract_address(),
-                fee_bps: 0,
-                accumulated_fees: 0,
-            });
+        let config: Config = storage::get_config(&env).unwrap_or(Config {
+            admin: env.current_contract_address(),
+            fee_bps: 0,
+            accumulated_fees: 0,
+        });
 
-        let token: Address = env
-            .storage()
-            .instance()
-            .get(&Symbol::new(&env, "token"))
-            .expect("token not set");
+        let token: Address = storage::get_token(&env).expect("token not set");
 
         let token_client = token::Client::new(&env, &token);
         let contract_balance = token_client.balance(&env.current_contract_address());
 
-        // Accumulate YES pool, NO pool, and escrowed bonds across all markets.
-        let next_id: u64 = env
-            .storage()
-            .instance()
-            .get(&Symbol::new(&env, "next_id"))
-            .unwrap_or(0);
+        // O(1): read the incrementally maintained instance totals instead of
+        // scanning every market in `0..next_id`.
+        let pool_sum = storage::get_total_pool_liability(&env);
+        let escrowed_bonds = storage::get_total_escrowed_bonds(&env);
 
-        let mut net_yes_pool: i128 = 0;
-        let mut net_no_pool: i128 = 0;
-        let mut escrowed_bonds: i128 = 0;
-
-        for market_id in 0..next_id {
-            let maybe_market: Option<Market> = env
-                .storage()
-                .persistent()
-                .get(&Self::market_key(&env, market_id));
-            if let Some(market) = maybe_market {
-                // Net pools = gross wagers minus amounts already paid out via claim.
-                // `market.claimed` tracks the total payout (principal + cross-pool share)
-                // that has already left the contract, so it must be subtracted from the
-                // combined pool to avoid double-counting.
-                let gross_pool = market.total_yes + market.total_no;
-                let net_pool = gross_pool - market.claimed;
-                // Apportion the net pool proportionally to YES/NO sides.
-                if gross_pool > 0 {
-                    net_yes_pool += (net_pool * market.total_yes) / gross_pool;
-                    net_no_pool  += net_pool - (net_pool * market.total_yes) / gross_pool;
-                }
-                escrowed_bonds += market.escrowed_bonds;
-            }
-        }
-
-        let pool_sum = net_yes_pool + net_no_pool;
-        let expected_balance = config.accumulated_fees + pool_sum + escrowed_bonds;
+        let expected_balance = math::checked_add(
+            math::checked_add(config.accumulated_fees, pool_sum)
+                .expect("expected_balance overflow"),
+            escrowed_bonds,
+        )
+        .expect("expected_balance overflow");
 
         // The invariant holds when the contract holds at least as much as owed.
         // Strict equality would fail by dust from integer division truncation.
@@ -588,11 +510,11 @@ impl PredictionMarket {
 
     /// Storage key for a market.
     fn market_key(env: &Env, id: u64) -> (Symbol, u64) {
-        (Symbol::new(env, "market"), id)
+        storage::market_key(env, id)
     }
 
     /// Storage key for a bettor's position in a market.
     fn position_key(env: &Env, market_id: u64, bettor: &Address) -> (Symbol, u64, Address) {
-        (Symbol::new(env, "position"), market_id, bettor.clone())
+        storage::position_key(env, market_id, bettor)
     }
 }

@@ -1,6 +1,6 @@
 #![no_std]
 
-use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Address, Bytes, BytesN, Env, String};
+use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Address, Bytes, BytesN, Env, String, Vec};
 
 /// Standardized contract error code ranges (#203).
 ///
@@ -32,10 +32,32 @@ pub enum TokenError {
     NotAdmin            = 6,
     /// Caller is not the registered market contract address.
     UnauthorizedCaller  = 7,
+    /// Beneficiary already has an active (unclaimed) vesting schedule.
+    VestingAlreadyExists = 8,
+    /// Minting would push total supply above `MAX_SUPPLY`.
+    SupplyCapExceeded   = 9,
+    /// No vesting schedule exists for the beneficiary.
+    NoVestingSchedule   = 10,
+    /// Nothing is currently claimable.
+    NothingToClaim      = 11,
+    /// Upgrade has not been scheduled.
+    UpgradeNotScheduled = 12,
+    /// Timelock delay has not elapsed yet.
+    TimelockNotElapsed  = 13,
+    /// Approver has already approved this upgrade.
+    AlreadyApproved     = 14,
 }
 
 /// Default timelock delay: 48 hours, expressed in seconds.
 pub const DEFAULT_UPGRADE_DELAY: u64 = 48 * 60 * 60;
+
+/// Hard cap on total token supply (1 billion tokens at 7 decimals).
+pub const MAX_SUPPLY: i128 = 1_000_000_000 * 10_000_000;
+
+/// Persistent storage TTL threshold (ledgers) before extending.
+pub const TTL_THRESHOLD: u32 = 100_000;
+/// Persistent storage TTL bump (ledgers) applied on mutation.
+pub const TTL_BUMP: u32 = 500_000;
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -50,6 +72,13 @@ pub enum DataKey {
     Symbol,
     Decimals,
     Vesting(Address),
+    UpgradeAdmins,
+    UpgradeThreshold,
+    UpgradeDelay,
+    UpgradeApprovals,
+    PendingWasmHash,
+    UpgradeScheduledAt,
+    OracleMaxAge,
 }
 
 /// Linear vesting schedule for council reward tokens (#198).
@@ -85,6 +114,7 @@ impl IPredictTokenContract {
         env.storage().instance().set(&DataKey::Symbol, &symbol);
         env.storage().instance().set(&DataKey::Decimals, &decimals);
         env.storage().instance().set(&DataKey::TotalSupply, &0_i128);
+        Self::bump_instance(&env);
         Ok(())
     }
 
@@ -106,6 +136,7 @@ impl IPredictTokenContract {
         env.storage().instance().set(&DataKey::UpgradeAdmins, &admins);
         env.storage().instance().set(&DataKey::UpgradeThreshold, &threshold);
         env.storage().instance().set(&DataKey::UpgradeDelay, &effective_delay);
+        Self::bump_instance(&env);
         Ok(())
     }
 
@@ -219,6 +250,7 @@ impl IPredictTokenContract {
         if admin != stored { return Err(TokenError::NotAdmin); }
         admin.require_auth();
         env.storage().instance().set(&DataKey::MarketContract, &market);
+        Self::bump_instance(&env);
         Ok(())
     }
 
@@ -247,10 +279,23 @@ impl IPredictTokenContract {
         caller.require_auth();
         Self::require_market_contract(&env, &caller)?;
 
-        let balance = Self::balance(env.clone(), to.clone());
-        env.storage().persistent().set(&DataKey::Balance(to), &(balance + amount));
         let supply: i128 = env.storage().instance().get(&DataKey::TotalSupply).unwrap_or(0);
-        env.storage().instance().set(&DataKey::TotalSupply, &(supply + amount));
+        let new_supply = supply.checked_add(amount).ok_or(TokenError::SupplyCapExceeded)?;
+        if new_supply > MAX_SUPPLY {
+            return Err(TokenError::SupplyCapExceeded);
+        }
+
+        let balance = Self::balance(env.clone(), to.clone());
+        let new_balance = balance.checked_add(amount).ok_or(TokenError::SupplyCapExceeded)?;
+        env.storage().persistent().set(&DataKey::Balance(to.clone()), &new_balance);
+        Self::bump_persistent(&env, &DataKey::Balance(to.clone()));
+        env.storage().instance().set(&DataKey::TotalSupply, &new_supply);
+        Self::bump_instance(&env);
+
+        env.events().publish(
+            (String::from_str(&env, "mint"), caller, to),
+            amount,
+        );
         Ok(())
     }
 
@@ -259,7 +304,8 @@ impl IPredictTokenContract {
     pub fn set_minter(env: Env, minter: Address) -> Result<(), TokenError> {
         let admin: Address = Self::require_admin(&env)?;
         admin.require_auth();
-        env.storage().persistent().set(&DataKey::AuthorizedMinter(minter), &true);
+        env.storage().persistent().set(&DataKey::AuthorizedMinter(minter.clone()), &true);
+        Self::bump_persistent(&env, &DataKey::AuthorizedMinter(minter));
         Ok(())
     }
 
@@ -281,10 +327,23 @@ impl IPredictTokenContract {
         if !is_minter {
             return Err(TokenError::UnauthorizedMinter);
         }
-        let balance = Self::balance(env.clone(), to.clone());
-        env.storage().persistent().set(&DataKey::Balance(to), &(balance + amount));
         let supply: i128 = env.storage().instance().get(&DataKey::TotalSupply).unwrap_or(0);
-        env.storage().instance().set(&DataKey::TotalSupply, &(supply + amount));
+        let new_supply = supply.checked_add(amount).ok_or(TokenError::SupplyCapExceeded)?;
+        if new_supply > MAX_SUPPLY {
+            return Err(TokenError::SupplyCapExceeded);
+        }
+
+        let balance = Self::balance(env.clone(), to.clone());
+        let new_balance = balance.checked_add(amount).ok_or(TokenError::SupplyCapExceeded)?;
+        env.storage().persistent().set(&DataKey::Balance(to.clone()), &new_balance);
+        Self::bump_persistent(&env, &DataKey::Balance(to.clone()));
+        env.storage().instance().set(&DataKey::TotalSupply, &new_supply);
+        Self::bump_instance(&env);
+
+        env.events().publish(
+            (String::from_str(&env, "mint"), minter, to),
+            amount,
+        );
         Ok(())
     }
 
@@ -297,9 +356,16 @@ impl IPredictTokenContract {
         if from_balance < amount {
             return Err(TokenError::InsufficientBalance);
         }
-        env.storage().persistent().set(&DataKey::Balance(from), &(from_balance - amount));
+        env.storage().persistent().set(&DataKey::Balance(from.clone()), &(from_balance - amount));
+        Self::bump_persistent(&env, &DataKey::Balance(from.clone()));
         let to_balance = Self::balance(env.clone(), to.clone());
-        env.storage().persistent().set(&DataKey::Balance(to), &(to_balance + amount));
+        env.storage().persistent().set(&DataKey::Balance(to.clone()), &(to_balance + amount));
+        Self::bump_persistent(&env, &DataKey::Balance(to.clone()));
+
+        env.events().publish(
+            (String::from_str(&env, "transfer"), from, to),
+            amount,
+        );
         Ok(())
     }
 
@@ -313,11 +379,13 @@ impl IPredictTokenContract {
             return Err(TokenError::InsufficientBalance);
         }
         env.storage().persistent().set(&DataKey::Balance(from.clone()), &(from_balance - amount));
+        Self::bump_persistent(&env, &DataKey::Balance(from.clone()));
         let supply: i128 = env.storage().instance().get(&DataKey::TotalSupply).unwrap_or(0);
         env.storage().instance().set(&DataKey::TotalSupply, &(supply - amount));
+        Self::bump_instance(&env);
         env.events().publish(
-            (String::from_str(&env, "token"), String::from_str(&env, "burned")),
-            (from, amount),
+            (String::from_str(&env, "burn"), from),
+            amount,
         );
         Ok(())
     }
@@ -337,6 +405,30 @@ impl IPredictTokenContract {
         if total <= 0 || duration == 0 {
             return Err(TokenError::InvalidAmount);
         }
+
+        // Guard against overwriting an active schedule and stranding locked tokens (#383).
+        if let Some(existing) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, VestingSchedule>(&DataKey::Vesting(beneficiary.clone()))
+        {
+            if existing.claimed < existing.total {
+                return Err(TokenError::VestingAlreadyExists);
+            }
+        }
+
+        let supply: i128 = env.storage().instance().get(&DataKey::TotalSupply).unwrap_or(0);
+        let new_supply = supply.checked_add(total).ok_or(TokenError::SupplyCapExceeded)?;
+        if new_supply > MAX_SUPPLY {
+            return Err(TokenError::SupplyCapExceeded);
+        }
+
+        let contract = env.current_contract_address();
+        let contract_balance = Self::balance(env.clone(), contract.clone());
+        let new_contract_balance = contract_balance
+            .checked_add(total)
+            .ok_or(TokenError::SupplyCapExceeded)?;
+
         let schedule = VestingSchedule {
             start: env.ledger().timestamp(),
             duration,
@@ -344,13 +436,19 @@ impl IPredictTokenContract {
             claimed: 0,
         };
         env.storage().persistent().set(&DataKey::Vesting(beneficiary.clone()), &schedule);
-        let contract_balance = Self::balance(env.clone(), env.current_contract_address());
+        Self::bump_persistent(&env, &DataKey::Vesting(beneficiary.clone()));
         env.storage().persistent().set(
-            &DataKey::Balance(env.current_contract_address()),
-            &(contract_balance + total),
+            &DataKey::Balance(contract.clone()),
+            &new_contract_balance,
         );
-        let supply: i128 = env.storage().instance().get(&DataKey::TotalSupply).unwrap_or(0);
-        env.storage().instance().set(&DataKey::TotalSupply, &(supply + total));
+        Self::bump_persistent(&env, &DataKey::Balance(contract));
+        env.storage().instance().set(&DataKey::TotalSupply, &new_supply);
+        Self::bump_instance(&env);
+
+        env.events().publish(
+            (String::from_str(&env, "vesting_created"), beneficiary),
+            (total, duration),
+        );
         Ok(())
     }
 
@@ -391,17 +489,20 @@ impl IPredictTokenContract {
         if contract_balance < claimable {
             return Err(TokenError::InsufficientBalance);
         }
-        env.storage().persistent().set(&DataKey::Balance(contract), &(contract_balance - claimable));
+        env.storage().persistent().set(&DataKey::Balance(contract.clone()), &(contract_balance - claimable));
+        Self::bump_persistent(&env, &DataKey::Balance(contract));
         let beneficiary_balance = Self::balance(env.clone(), beneficiary.clone());
         env.storage().persistent().set(
             &DataKey::Balance(beneficiary.clone()),
             &(beneficiary_balance + claimable),
         );
+        Self::bump_persistent(&env, &DataKey::Balance(beneficiary.clone()));
         schedule.claimed += claimable;
         env.storage().persistent().set(&DataKey::Vesting(beneficiary.clone()), &schedule);
+        Self::bump_persistent(&env, &DataKey::Vesting(beneficiary.clone()));
         env.events().publish(
-            (String::from_str(&env, "token"), String::from_str(&env, "vested_claimed")),
-            (beneficiary, claimable),
+            (String::from_str(&env, "vested_claimed"), beneficiary),
+            claimable,
         );
         Ok(claimable)
     }
@@ -442,6 +543,16 @@ impl IPredictTokenContract {
 
     fn require_admin(env: &Env) -> Result<Address, TokenError> {
         env.storage().instance().get(&DataKey::Admin).ok_or(TokenError::NotInitialized)
+    }
+
+    /// Extend the TTL of a persistent storage entry so it is not archived.
+    fn bump_persistent(env: &Env, key: &DataKey) {
+        env.storage().persistent().extend_ttl(key, TTL_THRESHOLD, TTL_BUMP);
+    }
+
+    /// Extend the TTL of the contract instance storage.
+    fn bump_instance(env: &Env) {
+        env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_BUMP);
     }
 
     /// Verifies that `caller` matches the stored `MarketContract` address.

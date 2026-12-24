@@ -574,4 +574,303 @@ fn test_mint_rewards_old_market_rejected_after_update() {
     client.mint_rewards(&old_market, &recipient, &1_0000000_i128);
 }
 
+// ═══════════════════════════════════════════════════════════════════════════════
+//  Issue #383 — Vesting schedule overwrite protection
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// 21. Creating a second schedule for a beneficiary with unclaimed tokens is rejected
+#[test]
+#[should_panic(expected = "Error(Contract, #8)")]
+fn test_create_vesting_schedule_rejects_active_schedule() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = setup(&env);
+    let admin = init(&env, &client);
+
+    let beneficiary = Address::generate(&env);
+    client.create_vesting_schedule(&admin, &beneficiary, &100_0000000_i128, &0_u64, &1000_u64);
+
+    // Second schedule must be rejected while the first is still unclaimed
+    client.create_vesting_schedule(&admin, &beneficiary, &50_0000000_i128, &0_u64, &1000_u64);
+}
+
+// 22. Rejected overwrite mints nothing and leaves the original schedule intact
+#[test]
+fn test_create_vesting_schedule_rejection_strands_no_tokens() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = setup(&env);
+    let admin = init(&env, &client);
+
+    let beneficiary = Address::generate(&env);
+    client.create_vesting_schedule(&admin, &beneficiary, &100_0000000_i128, &0_u64, &1000_u64);
+
+    let supply_before = client.total_supply();
+    let contract_balance_before = client.balance(&client.address);
+
+    // Attempt to overwrite the active schedule; must be rejected
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.create_vesting_schedule(&admin, &beneficiary, &50_0000000_i128, &0_u64, &1000_u64);
+    }));
+    assert!(result.is_err(), "expected overwrite to be rejected");
+
+    // No additional tokens were minted and the original schedule is preserved
+    assert_eq!(client.total_supply(), supply_before);
+    assert_eq!(client.balance(&client.address), contract_balance_before);
+
+    let schedule = client.get_vesting_schedule(&beneficiary).unwrap();
+    assert_eq!(schedule.total, 100_0000000_i128);
+    assert_eq!(schedule.claimed, 0_i128);
+}
+
+// 23. A fully claimed schedule can be replaced by a new schedule
+#[test]
+fn test_create_vesting_schedule_replaces_fully_claimed_schedule() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = setup(&env);
+    let admin = init(&env, &client);
+
+    let beneficiary = Address::generate(&env);
+    client.create_vesting_schedule(&admin, &beneficiary, &100_0000000_i128, &0_u64, &0_u64);
+
+    // Claim everything so the schedule is complete
+    client.claim_vested(&beneficiary);
+    assert_eq!(client.balance(&beneficiary), 100_0000000_i128);
+
+    let schedule = client.get_vesting_schedule(&beneficiary).unwrap();
+    assert_eq!(schedule.claimed, schedule.total);
+
+    // Now a new schedule may be created for the same beneficiary
+    client.create_vesting_schedule(&admin, &beneficiary, &25_0000000_i128, &0_u64, &0_u64);
+    let new_schedule = client.get_vesting_schedule(&beneficiary).unwrap();
+    assert_eq!(new_schedule.total, 25_0000000_i128);
+    assert_eq!(new_schedule.claimed, 0_i128);
+}
+
+// 24. create_vesting_schedule emits a vesting_created event
+#[test]
+fn test_create_vesting_schedule_emits_event() {
+    use soroban_sdk::{symbol_short, IntoVal, Val, Vec};
+
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = setup(&env);
+    let admin = init(&env, &client);
+
+    let beneficiary = Address::generate(&env);
+    client.create_vesting_schedule(&admin, &beneficiary, &100_0000000_i128, &0_u64, &1000_u64);
+
+    let events = env.events().all();
+    let expected_topics: Vec<Val> =
+        (symbol_short!("vesting"), symbol_short!("created")).into_val(&env);
+
+    let mut found = false;
+    for i in 0..events.len() {
+        let (_, topics, _) = events.get(i).unwrap();
+        if topics == expected_topics {
+            found = true;
+            break;
+        }
+    }
+    assert!(found, "expected vesting_created event was not emitted");
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  Issue #384 — SEP-41 events, supply cap, and TTL extension
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// 25. mint publishes a SEP-41 ("mint", minter, to) -> amount event
+#[test]
+fn test_mint_emits_sep41_event() {
+    use soroban_sdk::{symbol_short, IntoVal, Val, Vec};
+
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = setup(&env);
+    let _admin = init(&env, &client);
+
+    let minter = Address::generate(&env);
+    client.set_minter(&minter);
+
+    let recipient = Address::generate(&env);
+    client.mint(&minter, &recipient, &10_0000000_i128);
+
+    let events = env.events().all();
+    let expected_topics: Vec<Val> =
+        (symbol_short!("mint"), minter.clone(), recipient.clone()).into_val(&env);
+    let expected_data: Val = 10_0000000_i128.into_val(&env);
+
+    let mut found = false;
+    for i in 0..events.len() {
+        let (_, topics, data) = events.get(i).unwrap();
+        if topics == expected_topics && data == expected_data {
+            found = true;
+            break;
+        }
+    }
+    assert!(found, "expected SEP-41 mint event was not emitted");
+}
+
+// 26. mint_rewards publishes a SEP-41 ("mint", minter, to) -> amount event
+#[test]
+fn test_mint_rewards_emits_sep41_event() {
+    use soroban_sdk::{symbol_short, IntoVal, Val, Vec};
+
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = setup(&env);
+    let admin = init(&env, &client);
+
+    let market = Address::generate(&env);
+    client.set_market_contract(&admin, &market);
+
+    let recipient = Address::generate(&env);
+    client.mint_rewards(&market, &recipient, &5_0000000_i128);
+
+    let events = env.events().all();
+    let expected_topics: Vec<Val> =
+        (symbol_short!("mint"), market.clone(), recipient.clone()).into_val(&env);
+    let expected_data: Val = 5_0000000_i128.into_val(&env);
+
+    let mut found = false;
+    for i in 0..events.len() {
+        let (_, topics, data) = events.get(i).unwrap();
+        if topics == expected_topics && data == expected_data {
+            found = true;
+            break;
+        }
+    }
+    assert!(found, "expected SEP-41 mint event from mint_rewards was not emitted");
+}
+
+// 27. transfer publishes a SEP-41 ("transfer", from, to) -> amount event
+#[test]
+fn test_transfer_emits_sep41_event() {
+    use soroban_sdk::{symbol_short, IntoVal, Val, Vec};
+
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = setup(&env);
+    let _admin = init(&env, &client);
+
+    let minter = Address::generate(&env);
+    client.set_minter(&minter);
+
+    let alice = Address::generate(&env);
+    let bob = Address::generate(&env);
+    client.mint(&minter, &alice, &100_0000000_i128);
+
+    client.transfer(&alice, &bob, &30_0000000_i128);
+
+    let events = env.events().all();
+    let expected_topics: Vec<Val> =
+        (symbol_short!("transfer"), alice.clone(), bob.clone()).into_val(&env);
+    let expected_data: Val = 30_0000000_i128.into_val(&env);
+
+    let mut found = false;
+    for i in 0..events.len() {
+        let (_, topics, data) = events.get(i).unwrap();
+        if topics == expected_topics && data == expected_data {
+            found = true;
+            break;
+        }
+    }
+    assert!(found, "expected SEP-41 transfer event was not emitted");
+}
+
+// 28. Minting beyond MAX_SUPPLY is rejected with a typed error
+#[test]
+#[should_panic(expected = "Error(Contract, #9)")]
+fn test_mint_exceeding_max_supply_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = setup(&env);
+    let _admin = init(&env, &client);
+
+    let minter = Address::generate(&env);
+    client.set_minter(&minter);
+
+    let recipient = Address::generate(&env);
+    client.mint(&minter, &recipient, &(crate::MAX_SUPPLY + 1));
+}
+
+// 29. mint_rewards beyond MAX_SUPPLY is rejected with a typed error
+#[test]
+#[should_panic(expected = "Error(Contract, #9)")]
+fn test_mint_rewards_exceeding_max_supply_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = setup(&env);
+    let admin = init(&env, &client);
+
+    let market = Address::generate(&env);
+    client.set_market_contract(&admin, &market);
+
+    let recipient = Address::generate(&env);
+    client.mint_rewards(&market, &recipient, &(crate::MAX_SUPPLY + 1));
+}
+
+// 30. create_vesting_schedule beyond MAX_SUPPLY is rejected with a typed error
+#[test]
+#[should_panic(expected = "Error(Contract, #9)")]
+fn test_create_vesting_schedule_exceeding_max_supply_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = setup(&env);
+    let admin = init(&env, &client);
+
+    let beneficiary = Address::generate(&env);
+    client.create_vesting_schedule(
+        &admin,
+        &beneficiary,
+        &(crate::MAX_SUPPLY + 1),
+        &0_u64,
+        &1000_u64,
+    );
+}
+
+// 31. Balance mutations extend the persistent TTL of the balance entry
+#[test]
+fn test_balance_ttl_extended_on_mutation() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = setup(&env);
+    let _admin = init(&env, &client);
+
+    let minter = Address::generate(&env);
+    client.set_minter(&minter);
+
+    let recipient = Address::generate(&env);
+    client.mint(&minter, &recipient, &10_0000000_i128);
+
+    let ttl = env.as_contract(&client.address, || {
+        env.storage()
+            .persistent()
+            .get_ttl(&crate::DataKey::Balance(recipient.clone()))
+    });
+    assert!(
+        ttl >= crate::TTL_THRESHOLD,
+        "balance entry TTL should be extended past the threshold"
+    );
+}
+
+// 32. Instance storage TTL is extended on config mutations
+#[test]
+fn test_instance_ttl_extended_on_mutation() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let client = setup(&env);
+    let _admin = init(&env, &client);
+
+    let minter = Address::generate(&env);
+    client.set_minter(&minter);
+
+    let ttl = env.as_contract(&client.address, || env.storage().instance().get_ttl());
+    assert!(
+        ttl >= crate::TTL_THRESHOLD,
+        "instance TTL should be extended past the threshold"
+    );
+}
+
 

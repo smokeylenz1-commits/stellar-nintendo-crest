@@ -1158,3 +1158,162 @@ fn test_one_sided_market_claim_no_panic() {
     assert!(pos.claimed);
 }
 
+// ═══════════════════════════════════════════════════════════════════════════════
+// MATH HELPERS
+// ═══════════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn test_math_checked_add_overflow() {
+    assert_eq!(math::checked_add(1, 2), Ok(3));
+    assert_eq!(math::checked_add(i128::MAX, 1), Err(Error::Overflow));
+    assert_eq!(math::checked_add(i128::MIN, -1), Err(Error::Overflow));
+}
+
+#[test]
+fn test_math_checked_sub_overflow() {
+    assert_eq!(math::checked_sub(5, 2), Ok(3));
+    assert_eq!(math::checked_sub(i128::MIN, 1), Err(Error::Overflow));
+    assert_eq!(math::checked_sub(i128::MAX, -1), Err(Error::Overflow));
+}
+
+#[test]
+fn test_math_mul_div_floor_rounding() {
+    // Exact division
+    assert_eq!(math::mul_div_floor(10, 10, 5), Ok(20));
+    // Floor rounding (not truncation toward zero)
+    assert_eq!(math::mul_div_floor(7, 1, 2), Ok(3));
+    assert_eq!(math::mul_div_floor(1, 1, 3), Ok(0));
+    // Zero numerator
+    assert_eq!(math::mul_div_floor(0, 123, 7), Ok(0));
+}
+
+#[test]
+fn test_math_mul_div_floor_division_by_zero() {
+    assert_eq!(math::mul_div_floor(10, 10, 0), Err(Error::DivisionByZero));
+}
+
+#[test]
+fn test_math_mul_div_floor_overflow() {
+    assert_eq!(math::mul_div_floor(i128::MAX, 2, 1), Err(Error::Overflow));
+}
+
+#[test]
+fn test_math_bps_of_bounds() {
+    // 2% of 100 XLM
+    assert_eq!(math::bps_of(100_0000000, 200), Ok(2_0000000));
+    // 0 bps is allowed
+    assert_eq!(math::bps_of(100_0000000, 0), Ok(0));
+    // 10_000 bps (100%) is allowed
+    assert_eq!(math::bps_of(100_0000000, 10_000), Ok(100_0000000));
+    // Above 10_000 bps is rejected
+    assert_eq!(math::bps_of(100_0000000, 10_001), Err(Error::InvalidAmount));
+    // Overflow path
+    assert_eq!(math::bps_of(i128::MAX, 10_000), Err(Error::Overflow));
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// STORAGE ROUND-TRIP
+// ═══════════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn test_storage_market_static_and_pool_round_trip() {
+    let t = setup();
+    let id = create_test_market(&t);
+    let user = Address::generate(&t.env);
+    fund_user(&t, &user, 200_0000000);
+    t.client.place_bet(&user, &id, &true, &100_0000000_i128);
+
+    let market = t.client.get_market(&id);
+
+    // Reassemble the split storage entries directly and compare with the
+    // unified view returned by get_market.
+    let static_part = storage::get_market_static(&t.env, id).expect("MarketStatic must exist");
+    let pool_part = storage::get_market_pool(&t.env, id).expect("MarketPool must exist");
+
+    assert_eq!(static_part.question, market.question);
+    assert_eq!(static_part.icon_url, market.icon_url);
+    assert_eq!(static_part.category, market.category);
+    assert_eq!(static_part.created_at, market.created_at);
+    assert_eq!(static_part.end_time, market.end_time);
+    assert_eq!(static_part.resolved, market.resolved);
+    assert_eq!(static_part.cancelled, market.cancelled);
+    assert_eq!(static_part.outcome, market.outcome);
+
+    assert_eq!(pool_part.total_yes, market.total_yes);
+    assert_eq!(pool_part.total_no, market.total_no);
+    assert_eq!(pool_part.bet_count, market.bet_count);
+
+    // Write back through storage and confirm the unified view is unchanged.
+    storage::set_market(&t.env, id, &market);
+    let reloaded = t.client.get_market(&id);
+    assert_eq!(reloaded, market);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// O(1) INVARIANT ACCOUNTING
+// ═══════════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn test_check_invariant_o1_after_bets_claims_and_fee_withdrawal() {
+    let t = setup();
+    let id = create_test_market(&t);
+    let alice = Address::generate(&t.env);
+    let bob = Address::generate(&t.env);
+    fund_user(&t, &alice, 500_0000000);
+    fund_user(&t, &bob, 500_0000000);
+
+    t.client.place_bet(&alice, &id, &true, &100_0000000_i128);
+    t.client.place_bet(&bob, &id, &false, &100_0000000_i128);
+
+    // Invariant holds while both sides are open.
+    assert!(t.client.check_invariant());
+
+    advance_time(&t.env, 3601);
+    t.client.resolve_market(&t.admin, &id, &true);
+
+    // Winner claim reduces pool liability.
+    t.client.claim(&alice, &id);
+    assert!(t.client.check_invariant());
+
+    // Loser claim does not change pool liability.
+    t.client.claim(&bob, &id);
+    assert!(t.client.check_invariant());
+
+    // Fee withdrawal reduces accumulated fees.
+    let treasury = Address::generate(&t.env);
+    t.client.withdraw_fees(&t.admin, &treasury);
+    assert!(t.client.check_invariant());
+}
+
+#[test]
+fn test_check_invariant_matches_full_scan_across_many_markets() {
+    let t = setup();
+    let mut expected_liability: i128 = 0;
+
+    // Create 50+ markets with bets spread across them.
+    for i in 0..55u32 {
+        let id = t.client.create_market(
+            &t.admin,
+            &String::from_str(&t.env, "Market"),
+            &String::from_str(&t.env, "https://x.png"),
+            &Category::Crypto,
+            &(3600_u64 + i as u64),
+        );
+        let user = Address::generate(&t.env);
+        fund_user(&t, &user, 100_0000000);
+        t.client.place_bet(&user, &id, &true, &10_0000000_i128);
+        expected_liability += 9_8000000; // 10 XLM minus 2% fee
+    }
+
+    // Incremental instance totals must match the full-scan sum.
+    assert_eq!(t.client.get_total_pool_liability(), expected_liability);
+    assert!(t.client.check_invariant());
+
+    // O(1) invariant check must not depend on market count.
+    let reads_before = t.env.budget().get().0;
+    assert!(t.client.check_invariant());
+    let reads_after = t.env.budget().get().0;
+    // A full scan of 55 markets would consume far more than a handful of reads.
+    assert!(reads_after - reads_before < 20);
+}
+
