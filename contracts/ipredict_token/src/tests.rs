@@ -874,3 +874,11 @@ fn test_instance_ttl_extended_on_mutation() {
 }
 
 
+
+
+#[test]
+fn token_error_codes_and_upgrade_delay_are_consistent() {
+    assert_eq!(DEFAULT_UPGRADE_DELAY, 48 * 60 * 60);
+    assert_eq!(TokenError::UnauthorizedCaller as u32, 7);
+    assert_eq!(error_codes::TOKEN_BASE, 200);
+}
