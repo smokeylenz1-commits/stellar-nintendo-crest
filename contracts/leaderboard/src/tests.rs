@@ -323,3 +323,12 @@ fn test_low_scorer_rejected_when_full() {
 fn test_bottom_pl
 
 /* … truncated 2710 chars — edit only what you need near the top … */
+
+
+#[test]
+fn leaderboard_constants_and_reason_variants_are_stable() {
+    assert_eq!(MAX_TOP_PLAYERS, 50);
+    assert_eq!(MAX_PAGE_SIZE, 20);
+    assert_ne!(PointsReason::Win, PointsReason::Loss);
+    assert_ne!(PointsReason::ReferralBonus, PointsReason::ManualAdjustment);
+}
