@@ -33,7 +33,7 @@
     "@types/pg": "^8.11.10",
     "@types/swagger-ui-express": "^4.1.8",
     "tsx": "^4.19.2",
-    "typescript": "^5.7.2",
+    "typescript": "^7.1.2",
     "vitest": "^2.1.8"
   }
 }
